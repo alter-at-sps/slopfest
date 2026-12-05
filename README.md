@@ -1,37 +1,74 @@
-The time of our newly anual sloppetitions are here! ;-;
+# Slopfest
 
-# Tests and Results
+Hear ye, hear ye, the time of our newly anual slopfest is here! Gather around and let's compare some llms.
 
-The task at hand will be more collaborative than automonous, the goal is to help the user with reading, parsing and extending a new codebase with only partial direction on where to look. Tasks operate on the `Monado` FOSS OpenXR runtime (added as a submodule to this repo).
+# Test Setup
 
-Models that will be tested:
- - `gpt-oss:20b` (bigger, but older)
+The goal for the models is to help the user with reading, parsing and adding a very minimal module to a new and quite complex codebase with only partial direction on where to look. Specifically, the models will operate on the `Monado` FOSS OpenXR runtime (added as a submodule to this repo).
+
+Ollama models that will be tested:
+ - `gpt-oss:20b`
  - `granite4.2:8b`
  - `qwen3.5:9b`
  - `gemma4:12b`
  - `ornith-1.5:9b`
  - `lfm3:1.7b`
 
+and for the funsies also a bigger quatized model ran on the `strata` engine instead of ollama:
+ - `inkling-2-mini-gsq-rco-iq3_s-256k`
+
 > [!note]
-> an exception has been given to the 6GB rule, as this is not running on the school network.
+> an exception has been given to the 6GB rule, as these tests are not being ran on the school network. More models are being tested for the same reason as well.
 
-Prompts live in `prompts/` and are executed in sorted order (`00_plan.md` then `01_code.md`). The pi harness command which is invoked to run each test is:
+A pi harness will be ran inside the `monado/` directory, with initial prompt at `prompt.md`. After which the user will respond to the agents questions (with not much thought put into it :>) for at most 3 prompts. Before every model run, `monado/` is reset to the pinned commit (upstream state) — `git reset --hard` plus `git clean -fd`; the diff of everything the run changed (modifications, new files, deletions) is captured to `results/<model>_<prompt>.diff` via staging + `git diff --cached`, and the repo is reset to the pinned commit again after the run.
 
+The pi harness command which is invoked to run each test is:
 ```
-pi --provider ollama --model <model> --session-id <id> -p --tools read,grep,find,ls,write,edit,codemode @../prompts/<prompt>.md
+pi --provider ollama --model <model> --session-id <id> --tools read,grep,find,ls,write,edit,codemode,web_search,fetch_content @../prompts/<prompt>.md
 ```
 
-(`-p` runs non-interactively so the run is scriptable and its output can be captured to a log; `<model>` is one of the models listed above. Tools are kept minimal: no `bash`, so models cannot run commands outside the repo or install anything globally. `write`/`edit` are enabled because `01_code.md` asks for an implementation.)
+> [!note]
+> Most notably the agent does not have access to the bash tool, this is just an arbitrary decision to minimize misbehavior on smaller models for this test. instead models should show their capability at using build-in tools provided by the harness.
 
-The pi harness runs inside the `monado/` directory, with prompts at `../prompts/...`. Before every prompt is run, `monado/` is reset to the pinned commit (upstream state) — `git reset --hard` plus `git clean -fd`; the diff of everything the run changed (modifications, new files, deletions) is captured to `results/<model>_<prompt>.diff` via staging + `git diff --cached`, and the repo is reset to the pinned commit again after the run. Each model runs each prompt in order, so 8 runs happen in total (4 models × 2 prompts). Sessions are created with deterministic `--session-id`s (`sloppetition-<model>-<prompt>`); any session with the same id from a previous run is deleted first, so reruns start fresh rather than resuming the previous transcript.
-
-Models are pulled as they are being tested (`ollama pull <model>` runs automatically before each test if the model is missing). Each run captures stdout/stderr to `results/<model>.log`, then exports the session to `results/<model>.html` via `pi --export` and prints exit codes (plan / implementation), elapsed time and the diff path.
+Models are pulled as they are being tested (`ollama pull <model>` runs automatically before each test if the model is missing). Each run captures the repo diff to `results/<model>.diff` and exports the pi session to `results/<model>.html` via `pi --export` and prints exit codes and elapsed time.
 
 Dispatch with `./dispatch.sh` (dry run by default — prints the exact commands) or `./dispatch.sh --run` to actually run the comparison. Use `--models` / `--out` / `--provider` to override the model list, output dir, and provider.
 
+# Results
+
+
+As a foreword, this task is intentionally a little mean on the LLMs. The prompts were not really in-depth or particularly insightful, the models we denied access to their `bash` tool which they usually use for almost all tasks when possible and they were given a task to integrate with a pretty above average codebase in C when it comes to both size, complexity and ... topic obscureness. (?) This most likely forced all the models outside their comfort zones of just copy-pasting javascript from memory and forced them to actaully engage with the task at hand, which was half-intentional to test the models capabilities in a real-world scenario.
+
+All of the models we ran with oversight multiple times while i tuned the prompt and the task itself for my liking witch the last batch result sessions and coding outputs being push to the repo in `results/`. (always a diff of monado agains upstream@`525c6c8ba280e7dc1d7d77ddcd7899c252fb1b0a` with the matching pi session export)
+
+---
+
+First, the dissapointments: `gpt-oss`, `granite4.2`, `gemma4` were... unusable for the lack of a better word. both `gpt-oss` and `gemma4` might have started of semi-strong but as context filled up they seemingly lost their ability to hold a coherent chain of thought or even perform tool calls, ollama's tool parser started failing with `gemma4` at some point and `gpt-oss` just didn't even bother using the tools half the time. `granite` on the other hand did look promising, but for whatever reason (possibly weigth format?) the model expands into 27GB hunk of tensors which ran at like 3 t/s on my machine (my system ram has quite a limited bandwidth and 50% was being offloaded to the CPU) so i gave up.
+
+Next is `qwen3.5`, a fairly old model as well at this point with `qwen3.8` and `qwen4` already being released, just not destilled enough to fit on my system yet. `qwen3.5` did ok, not great, or even good, but ok. Of course the output wasn't anywhere near usable, but it was the first model to show some basic competance in performing it own research and trying to figure out the task at hand at it's best and i can see why people garvitate to it. It's a very accesible model (it comes even in smaller sizes) while being very capable for how big it is. for some concrete examples it was the first model to figure out how *in general* to implement a monado driver and how to integrate it with the rest of the infrastructure inside monado but in general still failed to realize indirect things like which calls should be blocking or which tasks should have their own thread for polling.
+
+One surpising llm was `lfm3` which is a 1.7B model, on average a fifth the size of all the other models. (and a 12th of `gpt-oss`) For its incredible tight size it performed shokingly well. All the way through it was able to keep using its tools and even go on fairly reasonoble chains of thought. That's not saying it did super well on the actual task, with complex enough systems it starts getting a lil confused and can't really see the big picture (and that's also refrected in it's output code) and the moment its 256k context gets compacted it forgets almost everything it was working on which shows the "inteligence" comes from more the input data that the model itself. still for such a small model this is very impressive, and a nice llm for chores that needs almost no resources to run.
+
+The best ollama model was without a doubt `orinth1.5`, i knew about orinth before i started this excersise and it's also why i chose it as one of the models for this trial. The focus on recursive coding style thinking really comes though compared to the other models tested. It's probably the only model (apart from maybe qwen) which went out of its way to do a full sweep of the docs and code to try to understand what is even going on inside monado. (compared to most other models just reading a few files and promptly start spwewing buzz words and pretend they understand what they mean) It still not perfect though, it did in my opinion understand most of how monado conventions and systems operate but at the end of the day a 9B llm can only do so much. The final implementation is probably the best of the batch and probably with most tokens burnt for it (which is a good thing in this case) but with access only to fs tools and no way to build or test the code on its own, it did it's best checking and rechecking to yield a pretty decent skeleton for a monado driver *on its own*. (where as qwen had to be steered with pretty direct prompts to make anything close to usable)
+
+The last llm tested was my personal home setup just for fun and (unfair) comparison: the `inklink-2-mini` ran with the `strata` inference engine, a 26B model. (i said it was unfair) Kinda unsurprisingly it was the best performer, similar to `orinth1.5` but with a bigger model and a bigger context (128k vs 256k) it was able to reason much more clearly and actually figure out all the nooks and crannies of monado that had to be found or figured out from the little info that was given to it. (also by far the longest session out of all the models) There's not much to say, it was simply the best both in reasoning and coding. It's probably the only implementation that is close to being runnable and usable even with proper direction and some formating it might even escape the slopgrounds. Maybe in a year or two. (though slop is not really about model output quality per se, but about the person behind it after all)
+
+---
+
+In conclusion, i.. don't know. I didn't really plan this part out as i didn't really have a hipothesis in the first place.
+
+The simultaineous perceived quality and flaws of llms is kinda intriguing though. some models on the edge of being good like qwen and orinth *seem* to be producing good output at first, and if you never had expirience with what you with the model are working on, it might even trick you into thinking the output is correct. it all is very reliant on our confirmation bias to smuggle the slop past you and half the time it will succed. Even i (who is somewhat familiar with monado, but not all the systems) have been tricked a few times by the summaries until reviewing and realising it's kinda crap. Bad code that compiles is invisible to the user unless theres a bug after all. But slowly as the codebase and systems grow the bad design decisions crawl up from the shadows and either the llm will review half the repo to make up for the tech debt (making *another* set of design errors and slop along the way, since it's only trying to fix the one issue it came about) or it's just kinda has a break down.
+
+This works up the chain for multi-agent environments too, all the way up to the human manager in my opinion, but i digress.
+
+For "home" use i've summed my feelings for local inefence with the above ratings, basically anything below 20B params is not really capable of anything complex as this without plowing through a moutain of slop at which point it's just faster to do it on your own. They can of course be very capable at doing simple "busy work" and sketching up basic one-off scripts when needed and the small size can improve gen speed so they are not useless, you just have to be aware of their limits. For larger models (~25B-35B) that's where some basic atomonous tasks start to be more feasable with more than 50% success rate, still they are just llms and models often account for only a part of the story when it comes to agents capabilities anyway. (context, percision, harness, skills, tools, etc.)
+
+> [!note]
+> The entire results section has been written AI free. all opinions, experience (and typos) are only my own.
+
 # Inference Environment
 
-The tasks are being ran entirely on a local machine with a basic pi harness.
+The tasks are being ran entirely on a local machine.
 
 inference system specs:
 ```

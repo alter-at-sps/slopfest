@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 # dispatch.sh — run the sloppetition model comparison described in README.md
 #
-# Each ollama model runs every prompt in prompts/ (sorted order) in a single
-# session via the pi harness: the first prompt creates the session, the rest
-# resume it, so the model can plan then implement based on that plan.
 # monado/ is reset to the pinned (upstream) commit before each model run and
 # again afterwards; the diff produced by the whole run is captured to
 # results/<model>.diff.
@@ -20,7 +17,7 @@ set -euo pipefail
 
 MODELS=("gpt-oss:20b" "granite4.2:8b" "qwen3.5:9b" "gemma4:12b" "ornith-1.5:9b" "lfm3:1.7b")
 PROVIDER="ollama"
-TOOLS="read,grep,find,ls,write,edit,codemode,web_search,fetch"
+TOOLS="read,grep,find,ls,write,edit,codemode,web_search,fetch_content"
 OUT_DIR="results"
 RUN=0
 
@@ -38,9 +35,6 @@ done
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 OUT_DIR="$(readlink -m "$OUT_DIR")"
-
-PROMPTS=()
-mapfile -t PROMPTS < <(ls prompts/*.md 2>/dev/null | sort)
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -66,11 +60,11 @@ pull_model() {
 }
 
 export_session() {
-  local session_id="$1" html="$2" export_log="$3"
+  local session_id="$1" html="$2"
   local session_file
   session_file="$(find "$HOME/.pi/agent/sessions" -name "*_${session_id}.jsonl" -print -quit 2>/dev/null)"
   if [[ -n "$session_file" ]]; then
-    pi --export "$session_file" "$html" > "$export_log" 2>&1 || true
+    pi --export "$session_file" "$html" > /dev/null 2>&1 || true
   else
     echo "  WARNING: session file for '${session_id}' not found; skipping HTML export"
   fi
@@ -84,16 +78,11 @@ echo "=== sloppetition dispatch ==="
 echo "models:   ${MODELS[*]}"
 echo "provider: ${PROVIDER}"
 echo "tools:    ${TOOLS}"
-echo "prompts:  ${PROMPTS[*]}"
 echo "output:   ${OUT_DIR}/"
 echo ""
 
 FATAL=0
 
-if [[ ${#PROMPTS[@]} -eq 0 ]]; then
-  echo "WARNING: no prompts found in prompts/"
-  [[ "$RUN" -eq 1 ]] && FATAL=1
-fi
 if [[ ! -e monado/src ]]; then
   echo "WARNING: monado submodule not initialized (run: git submodule update --init)."
   [[ "$RUN" -eq 1 ]] && FATAL=1
@@ -140,24 +129,14 @@ fi
 
 run_model() {
   local m="$1"
-  local safe session_id log html export_log diff_file
+  local safe session_id html diff_file
   safe="$(safe_name "$m")"
   session_id="$(session_id_for "$safe")"
-  log="${OUT_DIR}/${safe}.log"
   html="${OUT_DIR}/${safe}.html"
-  export_log="${OUT_DIR}/${safe}.export.log"
   diff_file="${OUT_DIR}/${safe}.diff"
 
-  local first=1 p
-  for p in "${PROMPTS[@]}"; do
-    if [[ "$first" -eq 1 ]]; then
-      echo "cd monado && pi --provider ${PROVIDER} --model ${m} --session-id ${session_id} -p --tools ${TOOLS} @../${p}"
-      first=0
-    else
-      echo "cd monado && pi --session ${session_id} -p --tools ${TOOLS} @../${p}"
-    fi
-  done
-  echo "  (log: ${log}; diff: ${diff_file}; html: ${html})"
+  echo "cd monado && pi --provider ${PROVIDER} --model ${m} --session-id ${session_id} --tools ${TOOLS} @../prompt.md"
+  echo "  (diff: ${diff_file}; html: ${html})"
   echo ""
 
   [[ "$RUN" -eq 0 ]] && return
@@ -173,17 +152,8 @@ run_model() {
   # Fresh session for a rerun (delete any stale transcript with this id)
   delete_stale_session "$session_id"
 
-  first=1
-  for p in "${PROMPTS[@]}"; do
-    if [[ "$first" -eq 1 ]]; then
-      (cd monado && pi --provider "${PROVIDER}" --model "${m}" --session-id "${session_id}" \
-        -p --tools "${TOOLS}" @../"${p}" > "${log}" 2>&1) || rc_plan=$?
-      first=0
-    else
-      (cd monado && pi --provider "${PROVIDER}" --model "${m}" --session "${session_id}" \
-        -p --tools "${TOOLS}" @../"${p}" >> "${log}" 2>&1) || rc_impl=$?
-    fi
-  done
+  (cd monado && pi --provider "${PROVIDER}" --model "${m}" --session-id "${session_id}" \
+    --tools "${TOOLS}" @../prompt.md) || rc_plan=$?
   local end
   end=$(date +%s)
 
@@ -192,7 +162,7 @@ run_model() {
   git -C monado diff --cached > "${diff_file}"
   reset_monado
 
-  export_session "$session_id" "$html" "$export_log"
+  export_session "$session_id" "$html"
 
   printf '    exit=%d/%d (plan/impl)  elapsed=%ds  diff=%s\n\n' \
     "$rc_plan" "$rc_impl" "$((end-start))" "${diff_file}"

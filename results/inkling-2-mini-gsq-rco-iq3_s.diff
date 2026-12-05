@@ -1,0 +1,1657 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6a1a0d9de..597bc4f26 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -355,6 +355,7 @@ endif()
+ # Drivers to build (sorted)
+ option_with_deps(XRT_BUILD_DRIVER_ANDROID "Enable Android sensors driver" DEPENDS ANDROID)
+ option_with_deps(XRT_BUILD_DRIVER_ARDUINO "Enable Arduino input device with BLE" DEPENDS XRT_HAVE_DBUS)
++option_with_deps(XRT_BUILD_DRIVER_ASTROS "Enable Astros tracker driver (BLE)" DEPENDS XRT_HAVE_DBUS XRT_MODULE_CONSTELLATION_TRACKING)
+ option_with_deps(XRT_BUILD_DRIVER_BLUBUR_S1 "Enable 3Glasses Blubur S1 device driver" DEPENDS XRT_HAVE_INTERNAL_HID)
+ option_with_deps(XRT_BUILD_DRIVER_CONTACTGLOVE "Enable Melt Interface Technologies ContactGlove (CG2) device driver" DEPENDS XRT_HAVE_LINUX) # only Linux has serial right now
+ option_with_deps(XRT_BUILD_DRIVER_DAYDREAM "Enable the Google Daydream View controller driver (BLE)" DEPENDS XRT_HAVE_DBUS)
+@@ -477,6 +478,7 @@ list(
+ 	AVAILABLE_DRIVERS
+ 	"ANDROID"
+ 	"ARDUINO"
++	"ASTROS"
+ 	"BLUBUR_S1"
+ 	"CONTACTGLOVE"
+ 	"DAYDREAM"
+@@ -745,6 +747,7 @@ if(XRT_MODULE_OPENXR_STATE_TRACKER)
+ endif()
+ message(STATUS "#    DRIVER_ANDROID:              ${XRT_BUILD_DRIVER_ANDROID}")
+ message(STATUS "#    DRIVER_ARDUINO:              ${XRT_BUILD_DRIVER_ARDUINO}")
++message(STATUS "#    DRIVER_ASTROS:               ${XRT_BUILD_DRIVER_ASTROS}")
+ message(STATUS "#    DRIVER_BLUBUR_S1:            ${XRT_BUILD_DRIVER_BLUBUR_S1}")
+ message(STATUS "#    DRIVER_CONTACTGLOVE:         ${XRT_BUILD_DRIVER_CONTACTGLOVE}")
+ message(STATUS "#    DRIVER_DAYDREAM:             ${XRT_BUILD_DRIVER_DAYDREAM}")
+diff --git a/cmake/MonadoSetOptions.cmake b/cmake/MonadoSetOptions.cmake
+index d417becd9..4f487238a 100644
+--- a/cmake/MonadoSetOptions.cmake
++++ b/cmake/MonadoSetOptions.cmake
+@@ -76,6 +76,7 @@ function(monado_set_options)
+ 		# XRT_BUILD_DRIVER_* - Device drivers
+ 		XRT_BUILD_DRIVER_ANDROID
+ 		XRT_BUILD_DRIVER_ARDUINO
++		XRT_BUILD_DRIVER_ASTROS
+ 		XRT_BUILD_DRIVER_BLUBUR_S1
+ 		XRT_BUILD_DRIVER_CONTACTGLOVE
+ 		XRT_BUILD_DRIVER_DAYDREAM
+diff --git a/doc/astros-driver-design.md b/doc/astros-driver-design.md
+new file mode 100644
+index 000000000..d68d5c4fa
+--- /dev/null
++++ b/doc/astros-driver-design.md
+@@ -0,0 +1,248 @@
++# Astros driver — design document {#astros-driver-design}
++
++<!--
++Copyright 2026, Collabora, Ltd. and the Monado contributors
++SPDX-License-Identifier: BSL-1.0
++-->
++
++## Purpose
++
++This document captures the architecture of the Astros tracker driver (auto-probed
++IMU + grip/trigger floats + A/X face-button bools + constellation LED ring).
++It records what was implemented and what is still placeholder. All protocol,
++geometry, and IMU calibration values are placeholders — replace them once the
++firmware and hardware are finalized.
++
++## The hardware (as planned)
++
++- One IMU (accelerometer/gyroscope)
++- Two float inputs: grip and trigger ([0, 1])
++- Two bool inputs: A and X face buttons
++- A tracking ring (LEDs) ideal for constellation tracking (LED model: placeholder)
++- Communicate with the host over Bluetooth LE notify packets
++
++## Repo map (relevant parts)
++
++| Area | Path | Role |
++|---|---|---|
++| Interfaces | `src/xrt/include/xrt/` | Public C ABI: `xrt_device`, `xrt_prober`, `xrt_tracking`, `xrt_defines.h` (device-specific input enums by convention) |
++| Tracking interfaces | `src/xrt/include/tracking/` | `t_constellation.h` (blobs, `t_constellation_tracker_device`, LED models), IMU sample types |
++| Constellation tracker | `src/xrt/tracking/constellation/` | LED-model-based 6DoF multi-device tracker; fills each device's `xrt_imu_sink`; calls our `push_constellation_tracker_sample` |
++| Drivers | `src/xrt/drivers/` | One directory per driver; static library per driver |
++| Auxiliary | `src/xrt/auxiliary/` | `aux_os` (threading, time, **`os_ble` BlueZ/DBus**), `aux_util` (`u_device`, `u_var`, `u_debug`), `aux_math` (`m_imu_3dof`, `m_relation_history`) |
++| Builders | `src/xrt/targets/common/` | The setter-uppers; create the constellation tracker, add devices to it. **Deferred** — not part of this work. |
++| Target lists | `src/xrt/targets/common/target_lists.c` | Single registration point: `target_builder_list`, `target_entry_list`, `target_auto_list` |
++| Docs | `doc/` | `writing-driver.md`, `conventions.md` |
++
++## Integration path: auto-prober
++
++Astros trackers are not USB/HID devices, so a `xrt_prober_found_func_t` VID/PID
++entry does not apply. Use `xrt_auto_prober`, the same pattern as
++`daydream`/`arduino`/`realsense`/`euroc`:
++
++- `astros_create_auto_prober()` returns an `xrt_auto_prober` (`@implements xrt_auto_prober`).
++- In `lelo_dallas_autoprobe`, discover trackers and create **one `xrt_device`
++  per tracker**, writing `out_xdevs[0..N]` (N ≤ `XRT_MAX_DEVICES_PER_PROBE`, 16).
++- Return the number of devices created (0 if none found); negative on error.
++- `no_hmds` is ignored: trackers are not HMDs, so `no_hmds` does not apply.
++- Registration: append `astros_create_auto_prober` to `target_auto_list[]` in
++  `target_lists.c`, before OpenHMD.
++- No builder registration yet (deferred).
++
++## BLE discovery: new `os_ble` API
++
++The shared `os_ble` helper (`src/xrt/auxiliary/os/os_ble.h` + `os_ble_dbus.c`)
++previously only exposed single-device discovery
++(`os_ble_notify_open(dev_uuid, char_uuid, &ble)`, which matches the **first**
++advertising device).
++
++The Astros driver needs **all** trackers advertising the service, so the
++helper was extended with:
++
++```c
++int os_ble_notify_open_all(const char *service_uuid, const char *char_uuid,
++                           struct os_ble_device **out_devices,
++                           size_t out_devices_capacity,
++                           size_t *out_device_count);
++```
++
++- Iterates BlueZ managed objects; for each advertising device with the
++  matching **service UUID**, finds the notify-capable characteristic with the
++  matching **characteristic UUID** (`AcquireNotify`), and returns one
++  `os_ble_device` per matching device up to `out_devices_capacity`.
++- Returns 0 on success (with `out_device_count` set to the number found),
++  negative on failure. On failure, `out_device_count` may still be set.
++- The per-device `ble_notify` is initialized exactly like the single-device path
++  (`ble_notify_acquire_path`), so the read path is identical to `os_ble_notify_open`.
++- Linux stubs return `-1` (with `out_device_count = 0`), matching the other BLE stubs.
++
++If more multi-device consumers appear later, this API is the natural shared home.
++
++## BLE ingestion thread
++
++One thread per tracker (daydream pattern):
++
++- `os_thread_helper`-protected lock; `os_ble_read()` in a loop (short
++  read-retry loop, like daydream).
++- Parse packet → IMU sample + inputs.
++- Chirality comes from the packet flag bit (bit 0 = right chirality). The
++  builder's assigned chirality (via `xrt_device::notify_chirality`) is recorded
++  separately; a mismatch between the two is logged once as a warning. The
++  device **never overrides** the builder's chirality — same 4 inputs on both sides.
++- Convert BLE timestamps (device-truncated ns) — the packet has no trustworthy
++  host time base, so samples are stamped with host `time_state` time. Seq is
++  used only for gap detection.
++- IMU samples are pushed to the constellation tracker sink
++  (`xrt_sink_push_imu()`) when added to a tracker, and pushed to the
++  dead-reckoning fusion + relation history.
++- `update_inputs` refreshes timestamps and input values from the last parsed report.
++
++## Device (`xrt_device`)
++
++`@implements xrt_device`:
++
++- `update_inputs` — refresh timestamps + grip/trigger/A/X values from the last packet.
++- `get_tracked_pose` — **query the constellation tracker** if the device is added
++  to one (`t_constellation_tracker_get_tracked_pose()`). Fallback when no
++  constellation tracker is attached: **dead reckoning** via `m_imu_3dof` +
++  `m_relation_history`.
++- `notify_chirality` — records the builder-assigned chirality (and logs a
++  mismatch against the packet-reported one).
++- `destroy` — stop the thread, remove from the constellation tracker, free the
++  IMU resource, BLE handle, and variable tracking.
++- `supported` flags: `orientation_tracking`, `notify_chirality`.
++- Chirality: same 4 named inputs on both sides; the BLE packet reports the
++  chirality, the builder may also assign it.
++- `device_type`: `XRT_DEVICE_TYPE_GENERIC_TRACKER`.
++- Inputs: `XRT_INPUT_GENERIC_TRACKER_POSE` (pose, via `get_tracked_pose`) +
++  the four Astros-specific inputs. Inputs are reported directly — no wrapper/
++  emulator stage.
++- `m_imu_3dof` fusion is created with `M_IMU_3DOF_USE_GRAVITY_DUR_300MS`
++  (placeholder calibration).
++
++## Auto-prober (`astros_prober.c`)
++
++`@implements xrt_auto_prober`:
++
++- Discover trackers via `os_ble_notify_open_all(...)`.
++- Create one `astros_device` per discovered endpoint; on failure the device is destroyed.
++- `ASTROS_ENABLE` (default `true`) gates the whole prober via `debug_get_bool_option_astros_enable()`.
++- `no_hmds` ignored (trackers are not HMDs).
++- Serial: `"Astros tracker %d"` (placeholder numbering).
++- Serial identity is **not** read from the packet — the placeholder protocol
++  carries no serial field; the serial is a placeholder.
++
++## `astros_add_to_constellation_tracker`
++
++Mirrors `pssense_add_to_constellation_tracker()`:
++
++- `t_constellation_tracker_add_device(tracker, params, constellation_device, &id)`
++  with `params.led_model` + `params.imu_calibration`.
++- Store the returned `params.imu_sink`, the tracker, the device id.
++- `push_constellation_tracker_sample` — placeholder debug-only sink (TRACE log);
++  no LED-sync work yet.
++- `tracking_origin` is set to `t_constellation_tracker_get_tracking_origin(tracker)`.
++- Returns 0 / -1.
++
++## Placeholder BLE protocol sketch (not finalized)
++
++Marker packet, little-endian, fixed 26 bytes:
++
++```
++offset  size  field
++0       1     magic (0xA5)
++1       1     protocol version (1)
++2       1     flags (bit 0 = right chirality)
++3       1     buttons (bit 0 = A, bit 1 = X)
++4       2     sequence number (u16)
++6       4     device timestamp (truncated ns, wraps)
++10      6     accel (3 x int16, placeholder: 1000 raw = 1 G)
++16      6     gyro  (3 x int16, placeholder: 1000 raw = 1 rad/s)
++22      2     grip value (0..65535, maps to 0.0..1.0)
++24      2     trigger value (0..65535, maps to 0.0..1.0)
++```
++
++- Parser: tolerant — out-of-range magic/version → drop.
++- Serialization and field order are **not** final; do not lock them down.
++- The IMU scaling factors and the buttons/chirality bits are placeholder.
++
++## Placeholder LED model
++
++12-LED ring (placeholder geometry):
++
++- Ring radius 0.03 m, LED radius 0.003 m, visibility angle 90°.
++- LEDs evenly spaced in the local XY plane, normals radially outward.
++- IMU origin in the ring plane center (no mount offset).
++- `compute_led_visibility`: facing check only — no occlusion (simple
++  cosine-of-angle test on the LED normal).
++- IMU calibration values are copied from the pssense placeholder values
++  (1000 Hz nominal rate) — **not** measured.
++
++## New input enums in `xrt_defines.h`
++
++Device-specific inputs live in `xrt_defines.h` per convention:
++
++| Name | ID | Type |
++|---|---|---|
++| `XRT_INPUT_ASTROS_GRIP_VALUE`    | 0X1600 | VEC1_ZERO_TO_ONE |
++| `XRT_INPUT_ASTROS_TRIGGER_VALUE` | 0X1601 | VEC1_ZERO_TO_ONE |
++| `XRT_INPUT_ASTROS_A_CLICK`       | 0X1602 | BOOLEAN |
++| `XRT_INPUT_ASTROS_X_CLICK`       | 0X1603 | BOOLEAN |
++
++Device name enum: `XRT_DEVICE_ASTROS` (after `XRT_DEVICE_HAND_CTRL_EMU`).
++
++Same 4 named inputs on both sides. Pose comes via
++`XRT_INPUT_GENERIC_TRACKER_POSE` (via `get_tracked_pose`).
++
++## Build wiring (implemented)
++
++- `src/xrt/drivers/CMakeLists.txt`: `drv_astros STATIC` library
++  (`xrt-interfaces`, `tracking-includes`, `aux_os`, `aux_util`, `aux_os_ble`,
++  `aux_math`, `constellation`), guarded by `XRT_BUILD_DRIVER_ASTROS`.
++- `CMakeLists.txt`: `option_with_deps(XRT_BUILD_DRIVER_ASTROS ... DEPENDS XRT_HAVE_DBUS XRT_MODULE_CONSTELLATION_TRACKING)`,
++  added to `AVAILABLE_DRIVERS` and the status message.
++- `cmake/MonadoSetOptions.cmake`: `XRT_BUILD_DRIVER_ASTROS` in `_DRIVER_XRT_OPTIONS`.
++- `target_lists.c`: `astros_create_auto_prober` in `target_auto_list[]`
++  (before OpenHMD) + include.
++- `src/xrt/targets/common/CMakeLists.txt`: link `drv_astros` to `target_lists`.
++- `doc/changes/drivers/`: changelog fragment — **not yet created** (needs an MR number).
++- `doc/astros-driver-design.md` (this document): driver design.
++
++## Explicitly out of scope
++
++- No fake hardware.
++- No full system builder (wiring the constellation tracker into a builder is a later step).
++- No final protocol (placeholder only).
++- No final LED model geometry (placeholder only).
++- Linux-only OS assumptions (consistent with the rest of Monado; `os_ble` stubs on other platforms).
++- Tests: not yet (see Verification story).
++
++## Open questions (for implementation time)
++
++1. **Discovery**: done — shared `os_ble_notify_open_all` extension (not driver-local DBus).
++2. **Chirality capture**: from packet flag bit + builder-assigned via notify_chirality (warning on mismatch).
++3. **Serial identity**: not in the packet — serial is a placeholder `"Astros tracker %d"`.
++4. **Dead reckoning threshold**: uses `m_imu_3dof` with `M_IMU_3DOF_USE_GRAVITY_DUR_300MS` (placeholder calibration).
++5. **Naming/identifiers**: `XRT_DEVICE_ASTROS`; serial string `"Astros tracker %d"`.
++6. **Protocol field widths**: float vs ADC — placeholder, to be decided with the firmware author.
++7. **LED model final geometry**: ring radius/LED count/visibility angle — placeholder.
++8. **Chirality BLE flag semantics**: the packet flag bit is a placeholder — the real
++   encoding is unverified.
++
++## Verification story
++
++No hardware available. Before hardware:
++- Parser round-trip: encode a placeholder packet, parse it, verify fields.
++- Fake-packet ingestion: drive the thread loop with synthetic packets, verify
++  `update_inputs`, chirality, and that `get_tracked_pose` follows the pose
++  source contract (tracker when present; fusion fallback when not).
++
++## Related docs
++
++- `doc/writing-driver.md` — driver integration guide
++- `doc/conventions.md` — C naming/style/API conventions
++- `doc/howto-remote-driver.md` — packet-based driver example
++- Reference impl.: `src/xrt/drivers/pssense/` (constellation device),
++  `src/xrt/drivers/daydream/` (BLE auto-prober),
++  `src/xrt/drivers/solarxr/` (packet-based generic trackers),
++  `src/xrt/drivers/wmr/` (BT controller)
+diff --git a/src/xrt/auxiliary/os/os_ble.h b/src/xrt/auxiliary/os/os_ble.h
+index 74db2313d..ebc855c46 100644
+--- a/src/xrt/auxiliary/os/os_ble.h
++++ b/src/xrt/auxiliary/os/os_ble.h
+@@ -75,6 +75,24 @@ os_ble_destroy(struct os_ble_device **ble_dev_ptr)
+ int
+ os_ble_notify_open(const char *dev_uuid, const char *char_uuid, struct os_ble_device **out_ble);
+ 
++/*!
++ * Returns notification endpoints for every device that advertises the given service
++ * uuid and carries a notify-capable characteristic matching the given characteristic
++ * uuid.
++ *
++ * On success, @p out_devices is filled with @c *out_device_count @ref os_ble_device
++ * pointers. Each returned device must be destroyed with @ref os_ble_destroy.
++ * If the pool of found devices exceeds @p out_devices_capacity, only the first
++ * @p out_devices_capacity are returned.
++ *
++ * @returns Negative on failure and zero on success, with @c *out_device_count
++ *          set to the number of devices found.
++ *
++ * @ingroup aux_os
++ */
++int
++os_ble_notify_open_all(const char *service_uuid, const char *char_uuid, struct os_ble_device **out_devices, size_t out_devices_capacity, size_t *out_device_count);
++
+ /*!
+  * Returns write startpoints from the given device uuid and char uuid.
+  *
+diff --git a/src/xrt/auxiliary/os/os_ble_dbus.c b/src/xrt/auxiliary/os/os_ble_dbus.c
+index 6bf88d15b..3b2f5e96f 100644
+--- a/src/xrt/auxiliary/os/os_ble_dbus.c
++++ b/src/xrt/auxiliary/os/os_ble_dbus.c
+@@ -937,29 +937,17 @@ get_path_to_notify_char(
+ 	return 0;
+ }
+ 
++/*!
++ * Acquire a notify endpoint on the characteristic at the given @p char_path.
++ * On success, the device's @p bledev fd is set and 0 is returned.
++ */
+ static int
+-init_ble_notify(const char *dev_uuid, const char *char_uuid, struct ble_notify *bledev)
++ble_notify_acquire_path(struct ble_notify *bledev, const char *char_path)
+ {
+ 	DBusMessage *msg;
+-	int ret;
+-
+-	ret = ble_init(&bledev->bch);
+-	if (ret != 0) {
+-		return ret;
+-	}
+-
+-	char dbus_address[256]; // should be long enough
+-	XRT_MAYBE_UNUSED ssize_t written =
+-	    get_path_to_notify_char(&bledev->bch, dev_uuid, char_uuid, dbus_address, sizeof(dbus_address));
+-	if (written == 0) {
+-		return -1;
+-	}
+-	if (written < 0) {
+-		return -1;
+-	}
+ 
+ 	msg = dbus_message_new_method_call("org.bluez",                     // target for the method call
+-	                                   dbus_address,                    // object to call on
++	                                   char_path,                       // object to call on
+ 	                                   "org.bluez.GattCharacteristic1", // interface to call on
+ 	                                   "AcquireNotify");                // method name
+ 	if (msg == NULL) {
+@@ -1003,6 +991,26 @@ init_ble_notify(const char *dev_uuid, const char *char_uuid, struct ble_notify *
+ 	return 0;
+ }
+ 
++static int
++init_ble_notify(const char *dev_uuid, const char *char_uuid, struct ble_notify *bledev)
++{
++	int ret;
++
++	ret = ble_init(&bledev->bch);
++	if (ret != 0) {
++		return ret;
++	}
++
++	char dbus_address[256]; // should be long enough
++	XRT_MAYBE_UNUSED ssize_t written =
++	    get_path_to_notify_char(&bledev->bch, dev_uuid, char_uuid, dbus_address, sizeof(dbus_address));
++	if (written <= 0) {
++		return -1;
++	}
++
++	return ble_notify_acquire_path(bledev, dbus_address);
++}
++
+ 
+ /*
+  *
+@@ -1084,6 +1092,91 @@ os_ble_notify_open(const char *dev_uuid, const char *char_uuid, struct os_ble_de
+ 	return 1;
+ }
+ 
++int
++os_ble_notify_open_all(const char *service_uuid, const char *char_uuid, struct os_ble_device **out_devices, size_t out_devices_capacity, size_t *out_device_count)
++{
++	struct ble_conn_helper bch = {0};
++	DBusMessageIter args;
++	DBusMessageIter first_elm;
++	DBusMessage *msg;
++	size_t found = 0;
++	int ret;
++
++	ret = ble_init(&bch);
++	if (ret != 0) {
++		return ret;
++	}
++
++	ret = ble_get_managed_objects(&bch, &msg);
++	if (ret != 0) {
++		ble_close(&bch);
++		return ret;
++	}
++
++	dbus_message_iter_init(msg, &args);
++	ret = array_get_first_elem_of_type(&args, DBUS_TYPE_DICT_ENTRY, &first_elm);
++	if (ret < 0) {
++		// free reply
++		dbus_message_unref(msg);
++		ble_close(&bch);
++		return -1;
++	}
++
++	for_each(elm, first_elm)
++	{
++		const char *dev_path_str;
++
++		ret = device_has_uuid(&elm, service_uuid, &dev_path_str);
++		if (ret <= 0) {
++			continue;
++		}
++
++		if (found >= out_devices_capacity) {
++			break;
++		}
++
++		const char *char_path_str;
++		bool notifiable;
++		ret = gatt_char_has_uuid(&elm, char_uuid, &char_path_str, &notifiable);
++		if (ret <= 0 || !notifiable) {
++			continue;
++		}
++
++		char dbus_address[256]; // should be long enough
++		snprintf(dbus_address, sizeof(dbus_address), "%s", char_path_str);
++
++		struct ble_notify *bledev = U_TYPED_CALLOC(struct ble_notify);
++		bledev->base.read = os_ble_notify_read;
++		bledev->base.destroy = os_ble_notify_destroy;
++		bledev->fd = -1;
++
++		ret = ble_init(&bledev->bch);
++		if (ret != 0) {
++			os_ble_notify_destroy(&bledev->base);
++			continue;
++		}
++
++		ret = ble_notify_acquire_path(bledev, dbus_address);
++		if (ret != 0) {
++			os_ble_notify_destroy(&bledev->base);
++			continue;
++		}
++
++		out_devices[found] = &bledev->base;
++		found++;
++	}
++
++	// free reply
++	dbus_message_unref(msg);
++	ble_close(&bch);
++
++	if (out_device_count != NULL) {
++		*out_device_count = found;
++	}
++
++	return 0;
++}
++
+ int
+ os_ble_broadcast_write_value(const char *service_uuid, const char *char_uuid, uint8_t value)
+ {
+diff --git a/src/xrt/auxiliary/os/os_ble_stubs.c b/src/xrt/auxiliary/os/os_ble_stubs.c
+index 8f7af6ff3..2b6680f56 100644
+--- a/src/xrt/auxiliary/os/os_ble_stubs.c
++++ b/src/xrt/auxiliary/os/os_ble_stubs.c
+@@ -16,6 +16,15 @@ os_ble_notify_open(const char *dev_uuid, const char *char_uuid, struct os_ble_de
+ 	return -1;
+ }
+ 
++int
++os_ble_notify_open_all(const char *service_uuid, const char *char_uuid, struct os_ble_device **out_devices, size_t out_devices_capacity, size_t *out_device_count)
++{
++	if (out_device_count != NULL) {
++		*out_device_count = 0;
++	}
++	return -1;
++}
++
+ int
+ os_ble_broadcast_write_value(const char *service_uuid, const char *char_uuid, uint8_t value)
+ {
+diff --git a/src/xrt/drivers/CMakeLists.txt b/src/xrt/drivers/CMakeLists.txt
+index 5ab60b07d..e2bbc0417 100644
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -225,6 +225,30 @@ if(XRT_BUILD_DRIVER_PSSENSE)
+ 	list(APPEND ENABLED_DRIVERS pssense)
+ endif()
+ 
++if(XRT_BUILD_DRIVER_ASTROS)
++	add_library(
++		drv_astros STATIC
++		astros/astros_device.c
++		astros/astros_device.h
++		astros/astros_interface.h
++		astros/astros_led_model.h
++		astros/astros_protocol.h
++		astros/astros_prober.c
++		)
++	target_link_libraries(
++		drv_astros
++		PRIVATE
++			xrt-interfaces
++			tracking-includes
++			aux_os
++			aux_util
++			aux_os_ble
++			aux_math
++			constellation
++		)
++	list(APPEND ENABLED_DRIVERS astros)
++endif()
++
+ if(XRT_BUILD_DRIVER_PSVR)
+ 	add_library(
+ 		drv_psvr STATIC
+diff --git a/src/xrt/drivers/astros/astros_device.c b/src/xrt/drivers/astros/astros_device.c
+new file mode 100644
+index 000000000..0287cfc6a
+--- /dev/null
++++ b/src/xrt/drivers/astros/astros_device.c
+@@ -0,0 +1,448 @@
++// Copyright 2026, Collabora, Ltd.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Astros tracker device code.
++ * @author Astros Team
++ * @ingroup drv_astros
++ */
++
++#include "xrt/xrt_tracking.h"
++#include "xrt/xrt_compiler.h"
++
++#include "os/os_time.h"
++
++#include "math/m_imu_3dof.h"
++#include "math/m_relation_history.h"
++
++#include "tracking/t_constellation.h"
++#include "constellation/t_constellation_tracker.h"
++
++#include "util/u_debug.h"
++#include "util/u_misc.h"
++#include "util/u_device.h"
++#include "util/u_time.h"
++#include "util/u_var.h"
++#include "util/u_logging.h"
++
++#include "astros_device.h"
++
++#include <stdio.h>
++
++/*!
++ * Indices where each input is in the input list.
++ * @ingroup drv_astros
++ */
++enum astros_input_index
++{
++	ASTROS_POSE,
++	ASTROS_GRIP_VALUE,
++	ASTROS_TRIGGER_VALUE,
++	ASTROS_A_CLICK,
++	ASTROS_X_CLICK,
++	ASTROS_INPUT_COUNT,
++};
++
++DEBUG_GET_ONCE_LOG_OPTION(astros_log, "ASTROS_LOG", U_LOGGING_WARN)
++
++#define ASTROS_DEBUG(d, ...) U_LOG_XDEV_IFL_D(&(d)->base, (d)->log_level, __VA_ARGS__)
++#define ASTROS_INFO(d, ...) U_LOG_XDEV_IFL_I(&(d)->base, (d)->log_level, __VA_ARGS__)
++#define ASTROS_WARN(d, ...) U_LOG_XDEV_IFL_W(&(d)->base, (d)->log_level, __VA_ARGS__)
++#define ASTROS_ERROR(d, ...) U_LOG_XDEV_IFL_E(&(d)->base, (d)->log_level, __VA_ARGS__)
++#define ASTROS_TRACE(d, ...) U_LOG_XDEV_IFL_T(&(d)->base, (d)->log_level, __VA_ARGS__)
++
++/*
++ *
++ * Internal functions.
++ *
++ */
++
++static inline struct astros_device *
++astros_device(struct xrt_device *xdev)
++{
++	return (struct astros_device *)xdev;
++}
++
++/*!
++ * Forward a constellation tracker sample to the driver. For now this is a debug
++ * log sink; a future revision may hook LED sync or other refinements into here.
++ */
++static void
++astros_push_constellation_tracker_sample(struct t_constellation_tracker_device *device, struct t_constellation_tracker_sample *sample)
++{
++	struct astros_device *dev = container_of(device, struct astros_device, constellation_device);
++	(void)sample;
++	ASTROS_TRACE(dev, "Received constellation tracker sample");
++}
++
++/*!
++ * Reads one packet from the device, handling locking and checking if the thread has been told to shut down.
++ */
++static bool
++astros_read_one_packet(struct astros_device *dev, uint8_t *buffer, size_t size)
++{
++	os_thread_helper_lock(&dev->oth);
++
++	while (os_thread_helper_is_running_locked(&dev->oth)) {
++		int retries = 5;
++		int ret = -1;
++		os_thread_helper_unlock(&dev->oth);
++
++		while (retries > 0) {
++			ret = os_ble_read(dev->ble, buffer, size, 500);
++			if (ret == (int)size) {
++				break;
++			}
++			retries--;
++		}
++		if (ret == 0) {
++			U_LOG_W("Retrying Bluetooth read.");
++			// Must lock thread before check in while.
++			os_thread_helper_lock(&dev->oth);
++			continue;
++		}
++		if (ret < 0) {
++			ASTROS_ERROR(dev, "Failed to read device '%i'!", ret);
++			return false;
++		}
++		return true;
++	}
++
++	return false;
++}
++
++static void *
++astros_run_thread(void *ptr)
++{
++	struct astros_device *dev = (struct astros_device *)ptr;
++	//! @todo this should be injected at construction time
++	struct time_state *time = time_state_create(os_monotonic_get_ns());
++
++	uint8_t buffer[ASTROS_PROTOCOL_PACKET_SIZE];
++
++	// wait for a package to sync up, it's discarded but that's okay.
++	if (!astros_read_one_packet(dev, buffer, ARRAY_SIZE(buffer))) {
++		// Does null checking and sets to null.
++		time_state_destroy(&time);
++		return NULL;
++	}
++
++	while (astros_read_one_packet(dev, buffer, ARRAY_SIZE(buffer))) {
++		timepoint_ns now_ns = time_state_get_now(time);
++
++		struct astros_parsed_report report;
++		int ret = astros_parse_report(buffer, ARRAY_SIZE(buffer), &report);
++		if (ret != 0) {
++			ASTROS_WARN(dev, "Failed to parse packet (ret %d)", ret);
++			continue;
++		}
++
++		os_mutex_lock(&dev->lock);
++
++		if (!dev->has_report && dev->has_builder_chirality && dev->builder_hand != report.hand) {
++			ASTROS_WARN(dev,
++			             "BLE report chirality (%s) mismatches builder-assigned chirality (%s)",
++			             report.hand == XRT_HAND_LEFT ? "LEFT" : "RIGHT",
++			             dev->builder_hand == XRT_HAND_LEFT ? "LEFT" : "RIGHT");
++		}
++
++		dev->last_report = report;
++		dev->last_report_host_time_ns = now_ns;
++		dev->ble_hand = report.hand;
++		dev->has_report = true;
++
++		// Detect seq gaps (placeholder device timestamps are not trustworthy).
++		if (dev->has_seq && report.seq != (uint16_t)(dev->last_seq + 1u) && report.seq != dev->last_seq) {
++			ASTROS_WARN(dev, "Missed seq no %u. Previous was %u", report.seq, dev->last_seq);
++		}
++		dev->last_seq = report.seq;
++		dev->has_seq = true;
++
++		struct xrt_vec3 accel = {
++		    .x = ASTROS_ACCEL_RAW_TO_MS2(report.accel_raw.x),
++		    .y = ASTROS_ACCEL_RAW_TO_MS2(report.accel_raw.y),
++		    .z = ASTROS_ACCEL_RAW_TO_MS2(report.accel_raw.z),
++		};
++		struct xrt_vec3 gyro = {
++		    .x = ASTROS_GYRO_RAW_TO_RAD_SEC(report.gyro_raw.x),
++		    .y = ASTROS_GYRO_RAW_TO_RAD_SEC(report.gyro_raw.y),
++		    .z = ASTROS_GYRO_RAW_TO_RAD_SEC(report.gyro_raw.z),
++		};
++
++		m_imu_3dof_update(&dev->fusion, (uint64_t)now_ns, &accel, &gyro);
++		dev->has_fusion_sample = true;
++
++		struct xrt_space_relation space_relation = {
++		    .pose =
++		        {
++		            .orientation = dev->fusion.rot,
++		            .position = XRT_VEC3_ZERO,
++		        },
++		    .relation_flags = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
++		                      XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT,
++		    .angular_velocity = gyro,
++		};
++		m_relation_history_push(dev->imu_relation_history, &space_relation, (int64_t)now_ns);
++
++		if (dev->constellation_imu_sink != NULL) {
++			struct xrt_imu_sample sample = {
++			    .timestamp_ns = now_ns,
++			    .accel_m_s2 =
++			        {
++			            .x = (double)accel.x,
++			            .y = (double)accel.y,
++			            .z = (double)accel.z,
++			        },
++			    .gyro_rad_secs =
++			        {
++			            .x = (double)gyro.x,
++			            .y = (double)gyro.y,
++			            .z = (double)gyro.z,
++			        },
++			};
++			xrt_sink_push_imu(dev->constellation_imu_sink, &sample);
++		}
++
++		os_mutex_unlock(&dev->lock);
++	}
++
++	// Does null checking and sets to null.
++	time_state_destroy(&time);
++
++	return NULL;
++}
++
++static void
++astros_device_destroy(struct xrt_device *xdev)
++{
++	struct astros_device *dev = astros_device(xdev);
++
++	// Stop the thread helper first.
++	if (dev->oth.initialized) {
++		os_thread_helper_destroy(&dev->oth);
++	}
++
++	// Remove the device from the constellation tracker.
++	if (dev->constellation_tracker != NULL) {
++		t_constellation_tracker_remove_device(dev->constellation_tracker, dev->constellation_device_id);
++		dev->constellation_tracker = NULL;
++		dev->constellation_imu_sink = NULL;
++		dev->uses_constellation = false;
++	}
++
++	// Now that the thread is not running we can destroy the lock.
++	if (dev->lock_initialized) {
++		os_mutex_destroy(&dev->lock);
++	}
++
++	// Destroy the fusion.
++	m_imu_3dof_close(&dev->fusion);
++
++	m_relation_history_destroy(&dev->imu_relation_history);
++
++	// Remove the variable tracking.
++	u_var_remove_root(dev);
++
++	// Does null checking and zeros.
++	os_ble_destroy(&dev->ble);
++
++	// Does null checking and frees the allocation.
++	u_device_free(xdev);
++}
++
++static xrt_result_t
++astros_device_update_inputs(struct xrt_device *xdev)
++{
++	struct astros_device *dev = astros_device(xdev);
++
++	os_mutex_lock(&dev->lock);
++
++	if (!dev->has_report) {
++		for (uint32_t i = 0; i < (uint32_t)ASTROS_INPUT_COUNT; i++) {
++			dev->base.inputs[i].active = false;
++		}
++		os_mutex_unlock(&dev->lock);
++		return XRT_SUCCESS;
++	}
++
++	int64_t now = (int64_t)dev->last_report_host_time_ns;
++	for (uint32_t i = 0; i < (uint32_t)ASTROS_INPUT_COUNT; i++) {
++		dev->base.inputs[i].active = true;
++	}
++
++	dev->base.inputs[ASTROS_POSE].timestamp = now;
++	dev->base.inputs[ASTROS_GRIP_VALUE].timestamp = now;
++	dev->base.inputs[ASTROS_TRIGGER_VALUE].timestamp = now;
++	dev->base.inputs[ASTROS_A_CLICK].timestamp = now;
++	dev->base.inputs[ASTROS_X_CLICK].timestamp = now;
++
++	dev->base.inputs[ASTROS_GRIP_VALUE].value.vec1.x = dev->last_report.grip;
++	dev->base.inputs[ASTROS_TRIGGER_VALUE].value.vec1.x = dev->last_report.trigger;
++	dev->base.inputs[ASTROS_A_CLICK].value.boolean = dev->last_report.a_click;
++	dev->base.inputs[ASTROS_X_CLICK].value.boolean = dev->last_report.x_click;
++
++	os_mutex_unlock(&dev->lock);
++
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++astros_device_get_tracked_pose(struct xrt_device *xdev,
++                                 enum xrt_input_name name,
++                                 int64_t at_timestamp_ns,
++                                 struct xrt_space_relation *out_relation)
++{
++	struct astros_device *dev = astros_device(xdev);
++
++	if (name != XRT_INPUT_GENERIC_TRACKER_POSE) {
++		U_LOG_XDEV_UNSUPPORTED_INPUT(&dev->base, dev->log_level, name);
++		return XRT_ERROR_INPUT_UNSUPPORTED;
++	}
++
++	(*out_relation) = XRT_C11_COMPOUND(struct xrt_space_relation) XRT_SPACE_RELATION_ZERO;
++
++	os_mutex_lock(&dev->lock);
++
++	if (dev->uses_constellation) {
++		if (t_constellation_tracker_get_tracked_pose(dev->constellation_tracker,
++		                                             dev->constellation_device_id,
++		                                             (timepoint_ns)at_timestamp_ns,
++		                                             out_relation) < 0) {
++			(*out_relation) = XRT_C11_COMPOUND(struct xrt_space_relation) XRT_SPACE_RELATION_ZERO;
++		}
++	} else if (dev->has_fusion_sample) {
++		if (m_relation_history_get(dev->imu_relation_history, at_timestamp_ns, out_relation) == M_RELATION_HISTORY_RESULT_INVALID) {
++			(*out_relation) = XRT_C11_COMPOUND(struct xrt_space_relation) XRT_SPACE_RELATION_ZERO;
++		}
++	}
++
++	os_mutex_unlock(&dev->lock);
++
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++astros_device_notify_chirality(struct xrt_device *xdev,
++                                  bool has_chirality,
++                                  enum xrt_hand chirality)
++{
++	struct astros_device *dev = astros_device(xdev);
++
++	os_mutex_lock(&dev->lock);
++	dev->has_builder_chirality = has_chirality;
++	dev->builder_hand = chirality;
++	os_mutex_unlock(&dev->lock);
++
++	return XRT_SUCCESS;
++}
++
++/*
++ *
++ * Exported functions.
++ *
++ */
++
++struct astros_device *
++astros_device_create(struct os_ble_device *ble)
++{
++	struct astros_device *dev =
++	    U_DEVICE_ALLOCATE(struct astros_device, U_DEVICE_ALLOC_TRACKING_NONE, ASTROS_INPUT_COUNT, 0);
++	if (dev == NULL) {
++		return NULL;
++	}
++
++	// Defaults from the allocation.
++	dev->base.name = XRT_DEVICE_ASTROS;
++	dev->base.destroy = astros_device_destroy;
++	dev->base.update_inputs = astros_device_update_inputs;
++	dev->base.get_tracked_pose = astros_device_get_tracked_pose;
++	dev->base.notify_chirality = astros_device_notify_chirality;
++
++	dev->base.inputs[ASTROS_POSE].name = XRT_INPUT_GENERIC_TRACKER_POSE;
++	dev->base.inputs[ASTROS_GRIP_VALUE].name = XRT_INPUT_ASTROS_GRIP_VALUE;
++	dev->base.inputs[ASTROS_TRIGGER_VALUE].name = XRT_INPUT_ASTROS_TRIGGER_VALUE;
++	dev->base.inputs[ASTROS_A_CLICK].name = XRT_INPUT_ASTROS_A_CLICK;
++	dev->base.inputs[ASTROS_X_CLICK].name = XRT_INPUT_ASTROS_X_CLICK;
++
++	snprintf(dev->base.str, XRT_DEVICE_NAME_LEN, "Astros tracker");
++	static int controller_num = 0;
++	snprintf(dev->base.serial, XRT_DEVICE_NAME_LEN, "Astros tracker %d", controller_num++);
++
++	dev->base.device_type = XRT_DEVICE_TYPE_GENERIC_TRACKER;
++	dev->base.supported.orientation_tracking = true;
++	dev->base.supported.notify_chirality = true;
++
++	dev->ble = ble;
++	dev->log_level = debug_get_log_option_astros_log();
++
++	// LED model.
++	astros_build_led_model(&dev->led_model, dev->leds);
++
++	// Dead-reckoning fallback.
++	m_imu_3dof_init(&dev->fusion, M_IMU_3DOF_USE_GRAVITY_DUR_300MS);
++	m_relation_history_create(&dev->imu_relation_history);
++
++	if (os_mutex_init(&dev->lock) != 0) {
++		ASTROS_ERROR(dev, "Failed to initialize lock");
++		astros_device_destroy(&dev->base);
++		return NULL;
++	}
++	dev->lock_initialized = true;
++	if (os_thread_helper_init(&dev->oth) != 0) {
++		ASTROS_ERROR(dev, "Failed to initialize thread helper");
++		astros_device_destroy(&dev->base);
++		return NULL;
++	}
++
++	// Everything done, finally start the thread.
++	int ret = os_thread_helper_start(&dev->oth, astros_run_thread, dev);
++	if (ret != 0) {
++		ASTROS_ERROR(dev, "Failed to start thread!");
++		astros_device_destroy(&dev->base);
++		return NULL;
++	}
++
++	u_var_add_root(dev, "Astros tracker", true);
++	u_var_add_ro_vec3_f32(dev, &dev->fusion.last.accel, "last.accel");
++	u_var_add_ro_vec3_f32(dev, &dev->fusion.last.gyro, "last.gyro");
++
++	dev->has_builder_chirality = false;
++	dev->ble_hand = XRT_HAND_LEFT;
++
++	ASTROS_DEBUG(dev, "Created device!");
++
++	return dev;
++}
++
++int
++astros_add_to_constellation_tracker(struct xrt_device *xdev, struct t_constellation_tracker *tracker)
++{
++	struct astros_device *dev = astros_device(xdev);
++
++	if (dev->constellation_tracker != NULL) {
++		ASTROS_ERROR(dev, "Device is already attached to a constellation tracker");
++		return -1;
++	}
++
++	struct t_constellation_tracker_device_params params = {
++	    .led_model = dev->led_model,
++	    .imu_calibration = ASTROS_IMU_CALIBRATION,
++	};
++
++	dev->constellation_device.push_constellation_tracker_sample = astros_push_constellation_tracker_sample;
++
++	int ret = t_constellation_tracker_add_device(tracker, &params, &dev->constellation_device,
++	                                             &dev->constellation_device_id);
++	if (ret < 0) {
++		ASTROS_ERROR(dev, "Failed to add device to constellation tracker: %d", ret);
++		return -1;
++	}
++
++	dev->uses_constellation = true;
++	dev->constellation_tracker = tracker;
++	dev->constellation_imu_sink = params.imu_sink;
++
++	dev->base.tracking_origin = t_constellation_tracker_get_tracking_origin(tracker);
++
++	return 0;
++}
+diff --git a/src/xrt/drivers/astros/astros_device.h b/src/xrt/drivers/astros/astros_device.h
+new file mode 100644
+index 000000000..e28abf934
+--- /dev/null
++++ b/src/xrt/drivers/astros/astros_device.h
+@@ -0,0 +1,113 @@
++// Copyright 2026, Collabora, Ltd.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Astros tracker device.
++ * @author Astros Team
++ * @ingroup drv_astros
++ */
++
++#pragma once
++
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_defines.h"
++#include "xrt/xrt_tracking.h"
++
++#include "os/os_ble.h"
++#include "os/os_threading.h"
++
++#include "math/m_imu_3dof.h"
++#include "math/m_relation_history.h"
++#include "math/m_api.h"
++
++#include "tracking/t_constellation.h"
++
++#include "util/u_logging.h"
++
++#include "astros_protocol.h"
++#include "astros_led_model.h"
++#include "astros_interface.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*!
++ * @interface astros_device
++ * @brief Astros tracker device.
++ *
++ * @implements xrt_device
++ * @ingroup drv_astros
++ */
++struct astros_device
++{
++	/*! The underlying xrt_device. */
++	struct xrt_device base;
++
++	/*! BLE notification endpoint for this tracker. */
++	struct os_ble_device *ble;
++
++	/*! BLE read thread. */
++	struct os_thread_helper oth;
++	/*! Lock protecting the report state. */
++	struct os_mutex lock;
++	/*! Whether the lock is initialized. */
++	bool lock_initialized;
++
++	/*! Logging level for this device. */
++	enum u_logging_level log_level;
++
++	/*! Latest parsed BLE report. */
++	struct astros_parsed_report last_report;
++	/*! Host time of the latest parsed report. */
++	timepoint_ns last_report_host_time_ns;
++	/*! Whether a report has been parsed at least once. */
++	bool has_report;
++
++	/*! BLE-reported chirality from the last report (or invalid if unknown). */
++	enum xrt_hand ble_hand;
++
++	/*! The builder-assigned chirality, via notify_chirality. */
++	enum xrt_hand builder_hand;
++	/*! Whether the builder has assigned chirality. */
++	bool has_builder_chirality;
++
++	/*! LED model (built from placeholder parameters). */
++	struct t_constellation_tracker_led leds[ASTROS_LED_COUNT];
++	struct t_constellation_tracker_led_model led_model;
++
++	/*! Constellation tracker integration. */
++	struct t_constellation_tracker_device constellation_device;
++	struct t_constellation_tracker *constellation_tracker;
++	t_constellation_device_id_t constellation_device_id;
++	struct xrt_imu_sink *constellation_imu_sink;
++	bool uses_constellation;
++
++	/*! Dead-reckoning fallback: 3-DOF IMU fusion and relation history. */
++	struct m_imu_3dof fusion;
++	struct m_relation_history *imu_relation_history;
++	bool has_fusion_sample;
++
++	/*! Last device seq number for gap detection. */
++	uint16_t last_seq;
++	bool has_seq;
++};
++
++/*!
++ * Create a device from an opened BLE notification endpoint.
++ * Returns @c NULL on failure.
++ * @ingroup drv_astros
++ */
++struct astros_device *
++astros_device_create(struct os_ble_device *ble);
++
++/*!
++ * Add the device to a constellation tracker. Returns 0 on success and -1 on failure.
++ * @ingroup drv_astros
++ */
++int
++astros_add_to_constellation_tracker(struct xrt_device *xdev, struct t_constellation_tracker *tracker);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/drivers/astros/astros_interface.h b/src/xrt/drivers/astros/astros_interface.h
+new file mode 100644
+index 000000000..cb18b69d1
+--- /dev/null
++++ b/src/xrt/drivers/astros/astros_interface.h
+@@ -0,0 +1,39 @@
++// Copyright 2026, Collabora, Ltd.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Interface to @ref drv_astros.
++ * @author Astros Team
++ * @ingroup drv_astros
++ */
++
++#pragma once
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*!
++ * @defgroup drv_astros Astros tracker driver
++ * @ingroup drv
++ *
++ * @brief Driver for the Astros trackers (IMU + grip/trigger floats + A/X face-button bools + constellation LED ring).
++ */
++
++/*!
++ * Probing function for the Astros trackers.
++ *
++ * @ingroup drv_astros
++ */
++struct xrt_auto_prober *
++astros_create_auto_prober(void);
++
++/*!
++ * @dir drivers/astros
++ *
++ * @brief @ref drv_astros files.
++ */
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/drivers/astros/astros_led_model.h b/src/xrt/drivers/astros/astros_led_model.h
+new file mode 100644
+index 000000000..7f73f0f08
+--- /dev/null
++++ b/src/xrt/drivers/astros/astros_led_model.h
+@@ -0,0 +1,147 @@
++// Copyright 2026, Collabora, Ltd.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Astros tracker LED model. All values are placeholders.
++ * @ingroup drv_astros
++ */
++
++#pragma once
++
++#include <math.h>
++#include <stdint.h>
++
++#include "xrt/xrt_tracking.h"
++
++#include "tracking/t_constellation.h"
++
++#include "util/u_time.h"
++
++#include "math/m_api.h"
++
++/*!
++ * Placeholder LED model for the Astros tracker. All values below are placeholders and
++ * must be replaced with real measurements once the hardware is finalized.
++ *
++ * The model is a simple ring of LEDs:
++ *
++ *  - @ref ASTROS_LED_COUNT LEDs evenly spaced around a ring of radius @ref ASTROS_LED_RING_RADIUS_M
++ *  - Ring in the local XY plane, IMU origin at the ring origin (no offset)
++ *  - Normals radially outward in the ring plane
++ *  - Each LED as visible through @ref ASTROS_LED_VISIBILITY_ANGLE of the normal
++ */
++
++#define ASTROS_LED_RING_RADIUS_M 0.03f
++#define ASTROS_LED_RADIUS_M 0.003f
++#define ASTROS_LED_VISIBILITY_ANGLE DEG_TO_RAD(90.0f)
++#define ASTROS_LED_COUNT 12
++
++static const struct t_constellation_tracker_led_model_match_parameters ASTROS_MATCH_PARAMETERS = {
++    .min_leds_for_correspondence_search_without_prior = 7,
++    .min_leds_for_correspondence_search_with_prior = 5,
++};
++
++/*!
++ * Placeholder IMU noise calibration for the Astros tracker. This must be replaced with
++ * real measured values once the hardware is finalized.
++ */
++static const struct xrt_imu_noise_calibration ASTROS_IMU_CALIBRATION = {
++    // 1000Hz nominal rate
++    .nominal_sample_interval_ns = U_TIME_1S_IN_NS / 1000,
++    .gyro =
++        {
++            .noise_density = 1.5e-3,
++            .scale_factor_noise_density = 4.3301270e-4,
++            .cross_axis_noise_density = 2.1650635e-4,
++            .axis_saturation = 33.1612587,
++            .saturated_noise_density = 0.15114995,
++            .bias_random_walk = 1.745e-5,
++            .bias_initial_sigma = 4.363e-4,
++        },
++    .accel =
++        {
++            .noise_density = 8.8259848e-3,
++            .scale_factor_noise_density = 4.3301270e-4,
++            .cross_axis_noise_density = 2.1650635e-4,
++            .axis_saturation = 76.49187,
++            .saturated_noise_density = 2.1232020,
++            .bias_random_walk = 1e-3,
++            .bias_initial_sigma = 9.807e-3,
++        },
++    .accel_scale_random_walk = 1e-5,
++    .accel_scale_initial_sigma = 0.05,
++};
++
++/*!
++ * Placeholder visibility function: an LED is visible if it is facing towards the camera,
++ * i.e. the dot product of the LED normal and the direction towards the camera exceeds the
++ * cosine of the LED's visibility angle. This is a simple facing check without occlusion.
++ *
++ * @param[in] led_model The LED model containing the LED in question.
++ * @param[in] led       The index of the LED in question in the model.
++ * @param[in] T_obj_cam The transform from the root of the LED model to the camera.
++ * @return Whether the LED is visible from the given position.
++ * @public @memberof astros_led_model
++ */
++static bool
++astros_compute_led_visibility(struct t_constellation_tracker_led_model *led_model, uint32_t led, struct xrt_vec3 T_obj_cam)
++{
++	if (led >= led_model->led_count) {
++		return false;
++	}
++
++	struct xrt_vec3 normal = led_model->leds[led].normal;
++
++	// Direction from the origin of the model to the camera. The camera is assumed
++	// to be facing the origin, so this is the direction the camera looks from.
++	float length = sqrtf(T_obj_cam.x * T_obj_cam.x + T_obj_cam.y * T_obj_cam.y + T_obj_cam.z * T_obj_cam.z);
++	if (length < 1e-6f) {
++		return true;
++	}
++	struct xrt_vec3 cam_dir = {
++	    .x = T_obj_cam.x / length,
++	    .y = T_obj_cam.y / length,
++	    .z = T_obj_cam.z / length,
++	};
++
++	float dot = normal.x * cam_dir.x + normal.y * cam_dir.y + normal.z * cam_dir.z;
++	return dot > cosf(led_model->leds[led].visibility_angle);
++}
++
++/*!
++ * Builds the placeholder ring LED model into the given @p out_model, the
++ * @p out_leds array must be filled by the caller (@ref ASTROS_LED_COUNT entries).
++ *
++ * @param[out] out_model The model this fills in.
++ * @param[out] out_leds  The LEDs, owned by the model.
++ * @ingroup drv_astros
++ */
++static inline void
++astros_build_led_model(struct t_constellation_tracker_led_model *out_model, struct t_constellation_tracker_led *out_leds)
++{
++	for (size_t i = 0; i < ASTROS_LED_COUNT; i++) {
++		float angle = 2.0f * (float)M_PI * (float)i / (float)ASTROS_LED_COUNT;
++		out_leds[i] = (struct t_constellation_tracker_led){
++		    .position =
++		        {
++		            .x = ASTROS_LED_RING_RADIUS_M * cosf(angle),
++		            .y = ASTROS_LED_RING_RADIUS_M * sinf(angle),
++		            .z = 0.0f,
++		        },
++		    .normal =
++		        {
++		            .x = cosf(angle),
++		            .y = sinf(angle),
++		            .z = 0.0f,
++		        },
++		    .radius_m = ASTROS_LED_RADIUS_M,
++		    .visibility_angle = ASTROS_LED_VISIBILITY_ANGLE,
++		    .id = (t_constellation_led_id_it)i,
++	        };
++	}
++
++	out_model->leds = out_leds;
++	out_model->led_count = ASTROS_LED_COUNT;
++	out_model->match_parameters = ASTROS_MATCH_PARAMETERS;
++	out_model->compute_led_visibility = astros_compute_led_visibility;
++}
+diff --git a/src/xrt/drivers/astros/astros_prober.c b/src/xrt/drivers/astros/astros_prober.c
+new file mode 100644
+index 000000000..bf45d7ad3
+--- /dev/null
++++ b/src/xrt/drivers/astros/astros_prober.c
+@@ -0,0 +1,112 @@
++// Copyright 2026, Collabora, Ltd.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Astros tracker prober.
++ * @author Astros Team
++ * @ingroup drv_astros
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "xrt/xrt_prober.h"
++#include "xrt/xrt_defines.h"
++
++#include "util/u_misc.h"
++#include "util/u_debug.h"
++#include "util/u_logging.h"
++
++#include "astros_interface.h"
++#include "astros_device.h"
++#include "astros_protocol.h"
++
++/*!
++ * ASTROS_ENABLE: Should the experimental Astros driver be enabled.
++ * Default is @c true.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(astros_enable, "ASTROS_ENABLE", true)
++
++/*!
++ * Astros prober struct.
++ *
++ * @ingroup drv_astros
++ * @implements xrt_auto_prober
++ */
++struct astros_prober
++{
++	struct xrt_auto_prober base;
++	bool enabled;
++};
++
++static inline struct astros_prober *
++astros_prober(struct xrt_auto_prober *p)
++{
++	return (struct astros_prober *)p;
++}
++
++static void
++astros_prober_destroy(struct xrt_auto_prober *p)
++{
++	struct astros_prober *pastros = astros_prober(p);
++
++	free(pastros);
++}
++
++static int
++astros_prober_autoprobe(struct xrt_auto_prober *xap,
++                          cJSON *attached_data,
++                          bool no_hmds,
++                          struct xrt_prober *xp,
++                          struct xrt_device **out_xdevs)
++{
++	struct astros_prober *pastros = astros_prober(xap);
++	if (!pastros->enabled) {
++		return 0;
++	}
++	(void)attached_data;
++	(void)no_hmds;
++	(void)xp;
++
++	struct os_ble_device *ble_devices[XRT_MAX_DEVICES_PER_PROBE] = {NULL};
++	size_t device_count = 0;
++
++	int ret = os_ble_notify_open_all(ASTROS_BLE_SERVICE_UUID, ASTROS_BLE_CHARACTERISTIC_UUID,
++	                                 ble_devices, ARRAY_SIZE(ble_devices), &device_count);
++	if (ret != 0) {
++		U_LOG_W("Failed to enumerate Astros devices (ret %d)", ret);
++		return 0;
++	}
++
++	int out_index = 0;
++	for (size_t i = 0; i < device_count; i++) {
++		struct astros_device *dev = astros_device_create(ble_devices[i]);
++		if (dev == NULL) {
++			U_LOG_W("Failed to create Astros device (%zu)", i);
++			continue;
++		}
++
++		if (out_index >= XRT_MAX_DEVICES_PER_PROBE) {
++			// Too many devices, the device is leaking. Destroy it instead.
++			dev->base.destroy(&dev->base);
++			continue;
++		}
++		out_xdevs[out_index] = &dev->base;
++		out_index++;
++	}
++
++	return out_index;
++}
++
++struct xrt_auto_prober *
++astros_create_auto_prober(void)
++{
++	struct astros_prober *pastros = U_TYPED_CALLOC(struct astros_prober);
++	pastros->base.name = "Astros";
++	pastros->base.destroy = astros_prober_destroy;
++	pastros->base.lelo_dallas_autoprobe = astros_prober_autoprobe;
++	pastros->enabled = debug_get_bool_option_astros_enable();
++
++	return &pastros->base;
++}
+diff --git a/src/xrt/drivers/astros/astros_protocol.h b/src/xrt/drivers/astros/astros_protocol.h
+new file mode 100644
+index 000000000..e3355055b
+--- /dev/null
++++ b/src/xrt/drivers/astros/astros_protocol.h
+@@ -0,0 +1,156 @@
++// Copyright 2026, Collabora, Ltd.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Astros tracker protocol definition and parser.
++ * @ingroup drv_astros
++ */
++
++#pragma once
++
++#include "xrt/xrt_compiler.h"
++#include "xrt/xrt_defines.h"
++
++#include <stdint.h>
++#include <string.h>
++
++/*!
++ * BLE service UUID of Astros trackers.
++ *
++ * @note This is a placeholder. Replace it with the real service UUID once the tracker
++ *       firmware is finalized. The nil UUID is used as a safe placeholder, which will
++ *       never match a real device and therefore never probes a real device.
++ */
++#define ASTROS_BLE_SERVICE_UUID "00000000-0000-0000-0000-000000000000"
++
++/*!
++ * BLE characteristic UUID for the Astros notify characteristic (the same UUID the
++ * device advertises for its tracker reports).
++ */
++#define ASTROS_BLE_CHARACTERISTIC_UUID "00000000-0000-0000-0000-000000000001"
++
++/*!
++ * @note This is a placeholder protocol. Replace it with the real protocol once the
++ *       firmware is finalized. The layout below is explicitly not final.
++ *
++ * Packet layout (little-endian, fixed size):
++ *
++ *   offset  size  field
++ *   0       1     magic (@ref ASTROS_PROTOCOL_MAGIC)
++ *   1       1     protocol version (@ref ASTROS_PROTOCOL_VERSION)
++ *   2       1     flags (bit 0 = right chirality, bit 1 = reserved)
++ *   3       1     buttons (bit 0 = A click, bit 1 = X click)
++ *   4       2     sequence number
++ *   6       4     device timestamp (truncated ns, wraps)
++ *   10      6     accel (3 x int16), placeholder units: 1000 raw = 1 G
++ *   16      6     gyro (3 x int16), placeholder units: 1000 raw = 1 rad/s
++ *   22      2     grip value (0 .. 65535, maps to 0.0 .. 1.0)
++ *   24      2     trigger value (0 .. 65535, maps to 0.0 .. 1.0)
++ *
++ * @note The IMU scaling factors and the buttons/chirality bits are placeholder and
++ *       must be replaced once the real protocol is known.
++ */
++
++#define ASTROS_PROTOCOL_MAGIC 0xA5u
++#define ASTROS_PROTOCOL_VERSION 1u
++
++#define ASTROS_PROTOCOL_PACKET_SIZE 26u
++
++/*! @brief Flags bit 0: the tracker is right-chiral (otherwise left). */
++#define ASTROS_PROTOCOL_FLAG_RIGHT_CHIRALITY 0x01u
++
++/*! @brief Buttons bit 0: A button clicked in this report. */
++#define ASTROS_PROTOCOL_BUTTON_A 0x01u
++/*! @brief Buttons bit 1: X button clicked in this report. */
++#define ASTROS_PROTOCOL_BUTTON_X 0x02u
++
++/*! Placeholder raw->SI scaling for the IMU. */
++#define ASTROS_ACCEL_RAW_PER_G 1000.0f
++#define ASTROS_GYRO_RAW_PER_RAD_SEC 1000.0f
++
++#define ASTROS_ACCEL_RAW_TO_MS2(raw) ((float)(raw) / ASTROS_ACCEL_RAW_PER_G * 9.80665f)
++#define ASTROS_GYRO_RAW_TO_RAD_SEC(raw) ((float)(raw) / ASTROS_GYRO_RAW_PER_RAD_SEC)
++
++/*!
++ * @interface astros_parsed_report
++ * @brief A parsed Astros BLE report.
++ *
++ * @ingroup drv_astros
++ */
++struct astros_parsed_report
++{
++	/*! Sequence number from the device, as transmitted (may wrap). */
++	uint16_t seq;
++	/*! Truncated device timestamp in nanoseconds (wraps at 2^32 ns). */
++	uint32_t device_timestamp_ns;
++	/*! Grip value in [0, 1]. */
++	float grip;
++	/*! Trigger value in [0, 1]. */
++	float trigger;
++	/*! A button clicked in this report. */
++	bool a_click;
++	/*! X button clicked in this report. */
++	bool x_click;
++	/*! Chirality of the tracker. */
++	enum xrt_hand hand;
++	/*! Raw accel, placeholder units (1000 raw = 1 G). */
++	struct xrt_vec3_i32 accel_raw;
++	/*! Raw gyro, placeholder units (1000 raw = 1 rad/s). */
++	struct xrt_vec3_i32 gyro_raw;
++};
++
++/**!
++ * Parse a packet. Returns 0 on success and negative on failure.
++ *
++ * On success, @p out is filled with the parsed values.
++ * @param[in]  data   The packet.
++ * @param[in]  size   The size of the packet, must be >= @ref ASTROS_PROTOCOL_PACKET_SIZE.
++ * @param[out] out    Parsed report.
++ * @public @memberof astros_parsed_report
++ */
++static inline int
++astros_parse_report(const uint8_t *data, size_t size, struct astros_parsed_report *out) XRT_NONNULL_ALL
++{
++	if (data == NULL || out == NULL) {
++		return -1;
++	}
++	if (size < ASTROS_PROTOCOL_PACKET_SIZE) {
++		return -1;
++	}
++	if (data[0] != ASTROS_PROTOCOL_MAGIC) {
++		return -1;
++	}
++	if (data[1] != ASTROS_PROTOCOL_VERSION) {
++		return -1;
++	}
++
++	// little-endian helpers.
++	const uint8_t *p = data;
++	uint16_t seq = (uint16_t)p[4] | (uint16_t)p[5] << 8;
++	uint32_t timestamp_ns = (uint32_t)p[6] | (uint32_t)p[7] << 8 | (uint32_t)p[8] << 16 | (uint32_t)p[9] << 24;
++
++	struct xrt_vec3_i32 accel_raw = {
++		.x = (int16_t)((uint16_t)p[10] | (uint16_t)p[11] << 8),
++		.y = (int16_t)((uint16_t)p[12] | (uint16_t)p[13] << 8),
++		.z = (int16_t)((uint16_t)p[14] | (uint16_t)p[15] << 8),
++	};
++	struct xrt_vec3_i32 gyro_raw = {
++		.x = (int16_t)((uint16_t)p[16] | (uint16_t)p[17] << 8),
++		.y = (int16_t)((uint16_t)p[18] | (uint16_t)p[19] << 8),
++		.z = (int16_t)((uint16_t)p[20] | (uint16_t)p[21] << 8),
++	};
++	uint16_t grip_raw = (uint16_t)p[22] | (uint16_t)p[23] << 8;
++	uint16_t trigger_raw = (uint16_t)p[24] | (uint16_t)p[25] << 8;
++
++	out->seq = seq;
++	out->device_timestamp_ns = timestamp_ns;
++	out->accel_raw = accel_raw;
++	out->gyro_raw = gyro_raw;
++	out->grip = (float)grip_raw / 65535.0f;
++	out->trigger = (float)trigger_raw / 65535.0f;
++	out->a_click = (data[3] & ASTROS_PROTOCOL_BUTTON_A) != 0;
++	out->x_click = (data[3] & ASTROS_PROTOCOL_BUTTON_X) != 0;
++	out->hand = (data[2] & ASTROS_PROTOCOL_FLAG_RIGHT_CHIRALITY) != 0 ? XRT_HAND_RIGHT : XRT_HAND_LEFT;
++
++	return 0;
++}
+diff --git a/src/xrt/include/xrt/xrt_defines.h b/src/xrt/include/xrt/xrt_defines.h
+index 609a38a4f..1d9fb2ef2 100644
+--- a/src/xrt/include/xrt/xrt_defines.h
++++ b/src/xrt/include/xrt/xrt_defines.h
+@@ -917,6 +917,9 @@ enum xrt_device_name
+ 
+ 	// Hand based controller emulation.
+ 	XRT_DEVICE_HAND_CTRL_EMU,
++
++	// Astros trackers
++	XRT_DEVICE_ASTROS,
+ };
+ 
+ /*!
+@@ -1525,6 +1528,12 @@ enum xrt_input_name
+ 	XRT_INPUT_MAGNETRA2_GRIP_POSE                               = XRT_INPUT_NAME(0X150B, POSE),
+ 	XRT_INPUT_MAGNETRA2_AIM_POSE                                = XRT_INPUT_NAME(0X150C, POSE),
+ 
++	// Astros
++	XRT_INPUT_ASTROS_GRIP_VALUE                                 = XRT_INPUT_NAME(0X1600, VEC1_ZERO_TO_ONE),
++	XRT_INPUT_ASTROS_TRIGGER_VALUE                              = XRT_INPUT_NAME(0X1601, VEC1_ZERO_TO_ONE),
++	XRT_INPUT_ASTROS_A_CLICK                                    = XRT_INPUT_NAME(0X1602, BOOLEAN),
++	XRT_INPUT_ASTROS_X_CLICK                                    = XRT_INPUT_NAME(0X1603, BOOLEAN),
++
+ 	// clang-format on
+ };
+ 
+diff --git a/src/xrt/targets/common/CMakeLists.txt b/src/xrt/targets/common/CMakeLists.txt
+index 4269c9619..afb8aeeec 100644
+--- a/src/xrt/targets/common/CMakeLists.txt
++++ b/src/xrt/targets/common/CMakeLists.txt
+@@ -106,6 +106,10 @@ if(XRT_BUILD_DRIVER_DAYDREAM)
+ 	target_link_libraries(target_lists PRIVATE drv_daydream)
+ endif()
+ 
++if(XRT_BUILD_DRIVER_ASTROS)
++	target_link_libraries(target_lists PRIVATE drv_astros)
++endif()
++
+ if(XRT_BUILD_DRIVER_DEPTHAI)
+ 	target_link_libraries(target_lists PRIVATE drv_depthai)
+ endif()
+diff --git a/src/xrt/targets/common/target_lists.c b/src/xrt/targets/common/target_lists.c
+index 78efb9b3b..739c8b45c 100644
+--- a/src/xrt/targets/common/target_lists.c
++++ b/src/xrt/targets/common/target_lists.c
+@@ -64,6 +64,10 @@
+ #include "daydream/daydream_interface.h"
+ #endif
+ 
++#ifdef XRT_BUILD_DRIVER_ASTROS
++#include "astros/astros_interface.h"
++#endif
++
+ #ifdef XRT_BUILD_DRIVER_ANDROID
+ #include "android/android_prober.h"
+ #endif
+@@ -242,6 +246,11 @@ xrt_auto_prober_create_func_t target_auto_list[] = {
+     daydream_create_auto_prober,
+ #endif
+ 
++#ifdef XRT_BUILD_DRIVER_ASTROS
++    // Before OpenHMD
++    astros_create_auto_prober,
++#endif
++
+ #ifdef XRT_BUILD_DRIVER_OHMD
+     // OpenHMD almost as the end as we want to override it with native drivers.
+     oh_create_auto_prober,

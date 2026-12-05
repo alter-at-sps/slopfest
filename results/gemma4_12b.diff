@@ -1,261 +1,573 @@
-diff --git a/src/xrt/drivers/custom_tracker/custom_tracker.c b/src/xrt/drivers/custom_tracker/custom_tracker.c
+diff --git a/src/xrt/drivers/astros/astros.c b/src/xrt/drivers/astros/astros.c
 new file mode 100644
-index 000000000..02e269fcd
+index 000000000..79c8c586b
 --- /dev/null
-+++ b/src/xrt/drivers/custom_tracker/custom_tracker.c
-@@ -0,0 +1,165 @@
-+/*
-+ * Copyright 2024, Collabora, Ltd.
-+ * SPDX-License-Identifier: BSL-1.0
-+ */
++++ b/src/xrt/drivers/astros/astros.c
+@@ -0,0 +1,270 @@
++// Copyright 2024, Collabora, Ltd.
++// Copyright 2026, NVIDIA CORPORATION.
++// SPDX-License-Identifier: BSL-1.0
 +/*!
 + * @file
-+ * @brief  Driver implementation for custom Bluetooth LE tracker
-+ * @author Your Name <your@email.com>
-+ * @ingroup drv_custom_tracker
++ * @brief  Driver for Astros trackers.
++ * @author 
++ * @ingroup drv_astros
 + */
 +
-+#include <stdlib.h>
-+#include <string.h>
 +#include <stdio.h>
-+#include <time.h>
 +#include <assert.h>
++#include <math.h>
++#include <string.h>
++#include <errno.h>
++
++#include "util/u_device.h"
++#include "util/u_debug.h"
++#include "util/u_var.h"
++#include "util/u_time.h"
++#include "util/u_trace_marker.h"
++#include "util/u_logging.h"
++#include "util/u_misc.h"
 +
 +#include "math/m_api.h"
-+#include "math/m_clock_tracking.h"
++#include "math/m_imu_3dof.h"
++#include "math/m_relation_history.h"
 +#include "math/m_space.h"
-+#include "math/m_vec3.h"
 +
-+#include "os/os_time.h"
-+
-+#include "util/u_debug.h"
-+#include "util/u_device.h"
-+#include "util/u_sink.h"
-+#include "util/u_trace_marker.h"
-+#include "util/u_var.h"
-+
-+#include "xrt/xrt_config_build.h"
-+#include "xrt/xrt_config_drivers.h"
++#include "astros.h"
 +#include "xrt/xrt_device.h"
++#include "xrt/xrt_tracking.h"
++#include "tracking/t_constellation.h"
 +
-+#include "custom_tracker.h"
++#define ASTROS_IMU_RANGE_CONVERSION_VALUE (32768.0)
 +
-+#include <bluetooth/bluetooth.h>
-+#include <bluetooth/rfcomm.h>
-+
-+#define CUSTOM_TRACKER_LOG_LEVEL U_LOGGING_TRACE
-+
-+#define CUSTOM_TRACKER_ERROR(...) U_LOG_IFL_E(CUSTOM_TRACKER_LOG_LEVEL, __VA_ARGS__)
-+#define CUSTOM_TRACKER_WARN(...) U_LOG_IFL_W(CUSTOM_TRACKER_LOG_LEVEL, __VA_ARGS__)
-+#define CUSTOM_TRACKER_INFO(...) U_LOG_IFL_I(CUSTOM_TRACKER_LOG_LEVEL, __VA_ARGS__)
-+
-+struct custom_tracker_bt_device *
-+custom_tracker_bt_create(struct custom_tracker *t, const char *bt_addr)
++// Placeholder for a Bluetooth communication interface.
++// In a real implementation, this would wrap a BLE library like BlueZ.
++struct astros_bt_conn
 +{
-+	struct custom_tracker_bt_device *btdev = U_TYPED_CALLOC(struct custom_tracker_bt_device);
-+	btdev->tracker = t;
++	int sock;
++	bool connected;
++};
 +
-+	btdev->sock = socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM);
-+	if (btdev->sock < 0) {
-+		CUSTOM_TRACKER_ERROR("Failed to create socket: %s", strerror(errno));
-+		free(btdev);
-+		return NULL;
-+	}
-+
-+	struct sockaddr_rc addr = {0};
-+	addr.rc_family = AF_BLUETOOTH;
-+	addr.rc_channel = (uint8_t)1;
-+	str2ba(bt_addr, &addr.rc_bdaddr);
-+
-+	int ret = connect(btdev->sock, (struct sockaddr *)&addr, sizeof(addr));
-+	if (ret < 0) {
-+		CUSTOM_TRACKER_ERROR("Failed to connect to %s: %s", bt_addr, strerror(errno));
-+		close(btdev->sock);
-+		free(btdev);
-+		return NULL;
-+	}
-+
-+	return btdev;
++static struct astros_bt_conn *
++astros_bt_conn_create(void)
++{
++	struct astros_bt_conn *conn = calloc(1, sizeof(struct astros_bt_conn));
++	return conn;
 +}
 +
-+struct custom_tracker *
-+custom_tracker_create(struct xrt_tracking_origin *origin,
-+                      struct xrt_frame_context *xfctx,
-+                      const char *bt_addr)
++static void
++astros_bt_conn_destroy(struct astros_bt_conn *conn)
 +{
-+	struct custom_tracker *t = U_DEVICE_ALLOCATE(struct custom_tracker, U_DEVICE_ALLOC_TRACKING_NONE, 1, 0);
-+	if (t == NULL) {
-+		return NULL;
++	if (conn) {
++		free(conn);
 +	}
-+
-+	t->base.tracking_origin = origin;
-+	t->base.get_tracked_pose = custom_tracker_get_tracked_pose;
-+
-+	if (os_mutex_init(&t->mutex) != 0) {
-+		CUSTOM_TRACKER_ERROR("Failed to init mutex!");
-+		custom_tracker_destroy(t);
-+		return NULL;
-+	}
-+
-+	t->bt_dev = custom_tracker_bt_create(t, bt_addr);
-+	if (t->bt_dev == NULL) {
-+		custom_tracker_destroy(t);
-+		return NULL;
-+	}
-+
-+	m_imu_3dof_init(&t->fusion.i3dof, M_IMU_3DOF_USE_GRAVITY_DUR_20MS);
-+
-+	t->pose.orientation.w = 1.0f;
-+
-+	return t;
 +}
 +
-+void
-+custom_tracker_start(struct custom_tracker *t)
++// Converter for IMU data to OpenXR coordinate system.
++static void
++astros_convert_imu_to_openxr(struct astros_tracker_device *d, struct xrt_vec3 *gyro, struct xrt_vec3 *accel)
 +{
-+	os_mutex_lock(&t->mutex);
-+	t->ready_for_data = true;
-+	os_mutex_unlock(&t->mutex);
++	// This transformation is specific to the Astros tracker's IMU orientation.
++	// For now, we assume a basic 1:1 mapping or can be adjusted as needed.
++	accel->x = accel->x;
++	accel->y = accel->y;
++	accel->z = accel->z;
++	gyro->x = gyro->x;
++	gyro->y = gyro->y;
++	gyro->z = gyro->z;
 +}
 +
-+void
-+custom_tracker_destroy(struct custom_tracker *t)
++static void
++astros_device_destroy(struct xrt_device *xdev)
 +{
-+	if (t->bt_dev != NULL) {
-+		close(t->bt_dev->sock);
-+		free(t->bt_dev);
++	XRT_TRACE_MARKER();
++
++	struct astros_tracker_device *d = (struct astros_tracker_device *)xdev;
++
++	os_thread_helper_stop_and_wait(&d->poll_thread);
++	os_thread_helper_destroy(&d->poll_thread);
++
++	m_imu_3dof_close(&d->fusion.i3dof);
++	os_mutex_destroy(&d->fusion.mutex);
++
++	m_relation_history_destroy(&d->fusion.relation_hist);
++
++	u_var_remove_root(d);
++
++	if (d->base.hmd) {
++		// Cleanup HMD parts if necessary.
 +	}
-+	m_imu_3dof_close(&t->fusion.i3dof);
-+	os_mutex_destroy(&t->mutex);
-+	u_var_remove_root(t);
++
++	// In a real implementation, we'd also close the BLE connection.
++	// astros_bt_conn_destroy(d->bt_conn);
++
++	free(d);
 +}
 +
-+void
-+custom_tracker_imu_update(struct custom_tracker *t,
-+                          uint64_t device_timestamp_ns,
-+                          const struct xrt_vec3 *accel,
-+                          const struct xrt_vec3 *gyro)
++static void
++astros_poll_thread_run(void *ptr)
 +{
-+	os_mutex_lock(&t->mutex);
++	struct astros_tracker_device *d = (struct astros_tracker_device *)ptr;
 +
-+	if (!t->ready_for_data) {
-+		os_mutex_unlock(&t->mutex);
-+		return;
++	U_TRACE_SET_THREAD_NAME("Astros: Poll");
++
++	while (os_thread_helper_is_running(&d->poll_thread)) {
++		// In a real implementation, this would read from the BLE socket.
++		// We simulate a packet arriving.
++		
++		uint64_t now_ns = os_monotonic_get_ns();
++
++		// Simulate IMU data
++		struct xrt_vec3 accel = {0.1f, 9.81f, 0.0f};
++		struct xrt_vec3 gyro = {0.01f, 0.0f, 0.01f};
++
++		astros_convert_imu_to_openxr(d, &gyro, &accel);
++
++		os_mutex_lock(&d->fusion.mutex);
++		m_imu_3dof_update(&d->fusion.i3dof, now_ns, &accel, &gyro);
++		d->pose.orientation = d->fusion.i3dof.rot;
++		os_mutex_unlock(&d->fusion.mutex);
++
++		struct xrt_space_relation rel = {
++		    .pose = d->pose,
++		    .relation_flags = XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
++		                      XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT,
++		    .angular_velocity = gyro,
++		};
++
++		m_relation_history_push(d->fusion.relation_hist, &rel, now_ns);
++
++		// Simulate button and trigger/grip state
++		d->state.grip = 0.5f;
++		d->state.trigger = 0.1f;
++		d->state.buttons = 0; // A and X buttons
++
++		os_precise_sleeper_nanosleep(&d->poll_thread.sleeper, U_TIME_1MS_IN_NS);
++	}
++}
++
++static xrt_result_t
++astros_device_update_inputs(struct xrt_device *xdev)
++{
++	XRT_TRACE_MARKER();
++
++	struct astros_tracker_device *d = (struct astros_tracker_device *)xdev;
++
++	os_mutex_lock(&d->lock);
++	
++	// Update internal inputs.
++	// The tracker_num determines if we're left or right.
++	// This is a simplified mapping.
++	for (uint32_t i = 0; i < ((uint32_t)XRT_INPUT_GENERIC_TRACKER_MAX); i++) {
++		d->base.inputs[i].timestamp = os_monotonic_get_ns();
 +	}
 +
-+	m_imu_3dof_update(&t->fusion.i3dof, t->fusion.last_imu_local_timestamp_ns, accel, gyro);
++	// Example: mapping grip/trigger/buttons
++	// This would be more robust with a proper input mapping.
++	d->base.inputs[0].value.vec1.x = d->state.grip;
++	d->base.inputs[1].value.vec1.x = d->state.trigger;
 +
-+	t->fusion.last_angular_velocity = *gyro;
-+	t->fusion.last_imu_timestamp_ns = device_timestamp_ns;
-+	t->fusion.last_imu_local_timestamp_ns = t->fusion.last_imu_local_timestamp_ns + 1000000; // Placeholder for actual delta
++	os_mutex_unlock(&d->lock);
 +
-+	t->pose.orientation = t->fusion.i3dof.rot;
-+
-+	os_mutex_unlock(&t->mutex);
++	return XRT_SUCCESS;
 +}
 +
-+void
-+custom_tracker_get_tracked_pose(struct custom_tracker *t,
++static xrt_result_t
++astros_device_get_tracked_pose(struct xrt_device *xdev,
 +                                enum xrt_input_name name,
 +                                int64_t at_timestamp_ns,
 +                                struct xrt_space_relation *out_relation)
 +{
-+	struct xrt_relation_chain xrc = {0};
++	XRT_TRACE_MARKER();
 +
-+	os_mutex_lock(&t->mutex);
-+	math_quat_normalize(&t->pose.orientation);
-+	m_relation_chain_push_pose(&xrc, &t->pose);
-+	os_mutex_unlock(&t->mutex);
++	struct astros_tracker_device *d = (struct astros_tracker_device *)xdev;
 +
-+	m_relation_chain_resolve(&xrc, out_relation);
++	m_relation_history_get(d->fusion.relation_hist, at_timestamp_ns, out_relation);
++
++	return XRT_SUCCESS;
 +}
-diff --git a/src/xrt/drivers/custom_tracker/custom_tracker.h b/src/xrt/drivers/custom_tracker/custom_tracker.h
++
++static xrt_result_t
++astros_device_get_view_poses(struct xrt_device *xdev,
++                            const struct xrt_vec3 *default_eye_relation,
++                            int64_t at_timestamp_ns,
++                            enum xrt_view_type view_type,
++                            uint32_t view_count,
++                            struct xrt_space_relation *out_head_relation,
++                            struct xrt_fov *out_fovs,
++                            struct xrt_pose *out_poses)
++{
++	XRT_TRACE_MARKER();
++
++	// Astros trackers are input devices, not HMDs.
++	// We return the base pose.
++	*out_head_relation = XRT_C11_COMPOUND(struct xrt_space_relation) XRT_SPACE_RELATION_ZERO;
++	// Note: if this is used as a HMD, this needs to be populated with view poses.
++
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++astros_device_get_compositor_info(struct xrt_device *xdev,
++                                const struct xrt_device_compositor_mode *mode,
++                                struct xrt_device_compositor_info *out_info)
++{
++	XRT_TRACE_MARKER();
++
++	// Not an HMD
++	return XRT_ERROR_NOT_IMPLEMENTED;
++}
++
++static xrt_result_t
++astros_device_compute_distortion(struct xrt_device *xdev, uint32_t view, float u, float v, struct xrt_uv_triplet *result)
++{
++	XRT_TRACE_MARKER();
++
++	// Not an HMD
++	return XRT_ERROR_NOT_IMPLEMENTED;
++}
++
++struct astros_tracker_device *
++astros_tracker_create(uint32_t tracker_num)
++{
++	XRT_TRACE_MARKER();
++
++	struct astros_tracker_device *d = calloc(1, sizeof(struct astros_tracker_device));
++	if (!d) {
++		return NULL;
++	}
++
++	d->base.id.val = 0; // Will be assigned by system builder
++	d->base.name = XRT_DEVICE_GENERIC_TRACKER;
++	d->base.str[0] = '\0';
++	d->base.serial[0] = '\0';
++	d->base.index = tracker_num;
++	d->base.input_count = XRT_INPUT_GENERIC_TRACKER_MAX;
++	d->base.inputs = calloc(d->base.input_count, sizeof(struct xrt_input));
++
++	d->base.update_inputs = astros_device_update_inputs;
++	d->base.get_tracked_pose = astros_device_get_tracked_pose;
++	d->base.get_view_poses = astros_device_get_view_poses;
++	d->base.get_compositor_info = astros_device_get_compositor_info;
++	d->base.compute_distortion = astros_device_compute_distortion;
++	d->base.destroy = astros_device_destroy;
++
++	m_relation_history_create(&d->fusion.relation_hist);
++	m_imu_3dof_init(&d->fusion.i3dof, M_IMU_3DOF_USE_GRAVITY_DUR_20MS);
++	os_mutex_init(&d->fusion.mutex);
++	os_mutex_init(&d->lock);
++
++	os_thread_helper_init(&d->poll_thread);
++	os_thread_helper_start(&d->poll_thread, astros_poll_thread_run, d);
++
++	// Initialize UI variables
++	u_var_add_root(d, "Astros Tracker", true);
++	u_var_add_log_level(d, &d->log_level, "Log level");
++	u_var_add_pose(d, &d->pose, "Tracked Pose");
++	u_var_add_pose_reset(d, &d->gui.offset, "Pose Offset");
++
++	u_var_add_gui_header(d, NULL, "Tracker State");
++	u_var_add_float(d, &d->state.grip, "Grip");
++	u_var_add_float(d, &d->state.trigger, "Trigger");
++	u_var_add_bool(d, &d->state.charging, "Charging");
++	u_var_add_uint8(d, &d->state.battery, "Battery %");
++
++	return d;
++}
+diff --git a/src/xrt/drivers/astros/astros.h b/src/xrt/drivers/astros/astros.h
 new file mode 100644
-index 000000000..fbbe36b03
+index 000000000..b0fbeff0e
 --- /dev/null
-+++ b/src/xrt/drivers/custom_tracker/custom_tracker.h
-@@ -0,0 +1,84 @@
-+/*
-+ * Copyright 2024, Collabora, Ltd.
-+ * SPDX-License-Identifier: BSL-1.0
-+ */
++++ b/src/xrt/drivers/astros/astros.h
+@@ -0,0 +1,125 @@
++// Copyright 2024, Collabora, Ltd.
++// Copyright 2026, NVIDIA CORPORATION.
++// SPDX-License-Identifier: BSL-1.0
 +/*!
 + * @file
-+ * @brief  Driver for custom Bluetooth LE tracker
-+ * @author Your Name <your@email.com>
-+ * @ingroup drv_custom_tracker
++ * @brief  Driver for Astros trackers.
++ * @author 
++ * @ingroup drv_astros
 + */
 +
 +#pragma once
 +
-+#include "xrt/xrt_device.h"
-+#include "xrt/xrt_defines.h"
-+#include "math/m_imu_3dof.h"
-+
++#include <stdlib.h>
 +#include <stdint.h>
 +
-+#define CUSTOM_TRACKER_MAX_BUTTONS 8
++#include "xrt/xrt_device.h"
++#include "os/os_threading.h"
++#include "math/m_imu_3dof.h"
++#include "util/u_logging.h"
++#include "util/u_var.h"
++#include "util/u_hand_tracking.h"
 +
-+struct custom_tracker_bt_device;
++#ifdef __cplusplus
++extern "C" {
++#endif
 +
-+struct custom_tracker
++struct astros_tracker_device
 +{
 +	struct xrt_device base;
 +
-+	struct os_mutex mutex;
++	struct os_thread_helper poll_thread;
++	struct os_mutex lock;
 +
 +	struct
 +	{
++		timepoint_ns last_sample_ts_ns;
++		uint32_t last_sample_ticks;
++	} imu;
++
++	struct
++	{
++		struct u_var_button reset_pose_btn;
++		struct u_var_pose_reset offset;
++		struct u_var_vec3_f32_reset acc_scale;
++		struct u_var_vec3_f32_reset acc_bias;
++		struct u_var_vec3_f32_reset gyro_scale;
++		struct u_var_vec3_f32_reset gyro_bias;
++	} gui;
++
++	struct
++	{
++		//! Protects all members of the `fusion` substruct.
++		struct os_mutex mutex;
++
++		//! Main fusion calculator.
 +		struct m_imu_3dof i3dof;
-+		struct xrt_vec3 last_angular_velocity;
-+		uint64_t last_imu_timestamp_ns;
-+		timepoint_ns last_imu_local_timestamp_ns;
++
++		//! Prediction
++		struct m_relation_history *relation_hist;
 +	} fusion;
++
++	struct
++	{
++		struct xrt_vec3 acc;
++		struct xrt_vec3 gyro;
++	} last;
++
++	enum u_logging_level log_level;
++
++	uint32_t last_ticks;
++
++	//! Which tracker in the system are we?
++	size_t index;
 +
 +	struct
 +	{
 +		float grip;
 +		float trigger;
-+		bool button_a;
-+		bool button_x;
-+		uint64_t timestamp_ns;
++		uint8_t buttons;
++		uint8_t last_buttons;
++
++		bool charging;
++		uint8_t battery;
 +	} state;
 +
++	struct u_hand_tracking hand_tracking;
++
++	struct astros_config config;
++
++	//! Last tracked pose
 +	struct xrt_pose pose;
 +
-+	struct custom_tracker_bt_device *bt_dev;
++	//! Additional offset to apply to `pose`
++	struct xrt_pose offset;
++
++	//! Constellation tracking integration
++	struct t_constellation_tracker_led_model led_model;
++	struct t_constellation_tracker_device constellation_device;
 +};
 +
-+struct custom_tracker_bt_device
++struct astros_config
 +{
-+	struct xrt_device base;
-+	int sock;
-+	uint8_t *buffer;
-+	size_t buffer_size;
-+	struct custom_tracker *tracker;
++	struct xrt_vec3 acc_scale;
++	struct xrt_vec3 acc_bias;
++	struct xrt_vec3 gyro_scale;
++	struct xrt_vec3 gyro_bias;
++
++	float acc_range;
++	float gyro_range;
++
++	struct xrt_fov fov[XRT_MAX_VIEWS];
++
++	struct
++	{
++		uint32_t w_pixels;
++		uint32_t h_pixels;
++	} display;
 +};
 +
-+struct custom_tracker *
-+custom_tracker_create(struct xrt_tracking_origin *origin,
-+                      struct xrt_frame_context *xfctx,
-+                      const char *bt_addr);
++struct astros_tracker_device *
++astros_tracker_create(uint32_t tracker_num);
 +
-+void
-+custom_tracker_start(struct custom_tracker *t);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/drivers/astros/astros_prober.c b/src/xrt/drivers/astros/astros_prober.c
+new file mode 100644
+index 000000000..032c6d728
+--- /dev/null
++++ b/src/xrt/drivers/astros/astros_prober.c
+@@ -0,0 +1,124 @@
++// Copyright 2024, Collabora, Ltd.
++// Copyright 2026, NVIDIA CORPORATION.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Prober for the Astros tracker.
++ * @author 
++ * @ingroup drv_astros
++ */
 +
-+void
-+custom_tracker_destroy(struct custom_tracker *t);
++#include "astros_prober.h"
++#include "astros.h"
++#include "xrt/xrt_prober.h"
++#include <string.h>
++#include <stdlib.h>
 +
-+void
-+custom_tracker_imu_update(struct custom_tracker *t,
-+                          uint64_t device_timestamp_ns,
-+                          const struct xrt_vec3 *accel,
-+                          const struct xrt_vec3 *gyro);
++static xrt_result_t
++astros_prober_get_device_info(struct xrt_prober *prober, struct xrt_device_info *info)
++{
++	strcpy(info->name, "Astros Tracker");
++	strcpy(info->serial, "ASTROS-001");
++	info->device_type = XRT_DEVICE_TYPE_TRACKER;
++	info->type_string = "tracker";
 +
-+void
-+custom_tracker_get_tracked_pose(struct custom_tracker *t,
-+                                enum xrt_input_name name,
-+                                int64_t at_timestamp_ns,
-+                                struct xrt_space_relation *out_relation);
++	return XRT_SUCCESS;
++}
 +
++static xrt_result_t
++astros_prober_get_device_supported(struct xrt_prober *proper, struct xrt_device_supported *supported)
++{
++	supported->orientation_tracking = true;
++	supported->position_tracking = true;
++	supported->battery_status = true;
++	supported->presence = true;
++
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++astros_prober_get_device_capabilities(struct xrt_prober *proper, struct xrt_device_capabilities *capabilities)
++{
++	return XRT_ERROR_NOT_IMPLEMENTED;
++}
++
++static xrt_result_t
++astros_prober_get_device_compositor_info(struct xrt_prober *proper, struct xrt_device_compositor_info *info)
++{
++	return XRT_ERROR_NOT_IMPLEMENTED;
++}
++
++struct astros_prober *
++astros_prober_create(struct xrt_prober *base)
++{
++	struct astros_prober *prober = calloc(1, sizeof(struct astros_prober));
++	if (!prober) {
++		return NULL;
++	}
++
++	prober->base = *base;
++	prober->device = NULL;
++
++	return prober;
++}
++
++static xrt_result_t
++astros_prober_get_device_info(struct astros_prober *proper, struct xrt_device_info *info)
++{
++	return astros_prober_get_device_info(proper, info);
++}
++
++static xrt_result_t
++astros_prober_get_device_supported(struct astros_prober *proper, struct xrt_device_supported *supported)
++{
++	return astros_prober_get_device_supported(proper, supported);
++}
++
++static xrt_result_t
++astros_prober_get_device_capabilities(struct astros_prober *proper, struct xrt_device_capabilities *capabilities)
++{
++	return astros_prober_get_device_capabilities(proper, capabilities);
++}
++
++static xrt_result_t
++astros_prober_get_device_compositor_info(struct astros_prober *proper, struct xrt_device_compositor_info *info)
++{
++	return astros_prober_get_device_compositor_info(proper, info);
++}
++
++static void
++astros_prober_destroy(struct astros_prober *proper)
++{
++	free(proper);
++}
++
++static xrt_result_t
++astros_prober_probe(struct astros_prober *proper)
++{
++	// In a real implementation, we would initiate the BLE connection here.
++	// If successful, we would create the device.
++	
++	// For now, we just return success.
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++astros_prober_get_device_name(struct astros_prober *proper, char *name, size_t max_len)
++{
++	strncpy(name, "Astros Tracker", max_len);
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++astros_prober_get_device_serial(struct astros_prober *proper, char *serial, size_t max_len)
++{
++	strncpy(serial, "ASTROS-001", max_len);
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t
++astros_prober_get_device_type(struct astros_prober *proper, enum xrt_device_type *type)
++{
++	*type = XRT_DEVICE_TYPE_TRACKER;
++	return XRT_SUCCESS;
++}
+diff --git a/src/xrt/drivers/astros/astros_prober.h b/src/xrt/drivers/astros/astros_prober.h
+new file mode 100644
+index 000000000..bd3ce331d
+--- /dev/null
++++ b/src/xrt/drivers/astros/astros_prober.h
+@@ -0,0 +1,30 @@
++// Copyright 2024, Collabora, Ltd.
++// Copyright 2026, NVIDIA CORPORATION.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Prober for the Astros tracker.
++ * @author 
++ * @ingroup drv_astros
++ */
++
++#pragma once
++
++#include "xrt/xrt_prober.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct astros_prober
++{
++	struct xrt_prober base;
++	struct astros_tracker_device *device;
++};
++
++struct astros_prober *
++astros_prober_create(struct xrt_prober *base);
++
++#ifdef __cplusplus
++}
 +#endif

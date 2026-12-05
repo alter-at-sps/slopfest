@@ -1,230 +1,1048 @@
-diff --git a/src/xrt/targeting/common/HostBridge.cpp b/src/xrt/targeting/common/HostBridge.cpp
+diff --git a/DRIVER_PLAN.md b/DRIVER_PLAN.md
 new file mode 100644
-index 000000000..e78b5963f
+index 000000000..6f7356064
 --- /dev/null
-+++ b/src/xrt/targeting/common/HostBridge.cpp
-@@ -0,0 +1,24 @@
-+// Copyright 2026, ...
-+// SPDX-License-Identifier: BSL-1.0
-+#include "HostBridge.h"
-+#include <iostream>
++++ b/DRIVER_PLAN.md
+@@ -0,0 +1,200 @@
++# Astros Driver — Architecture Plan (Driver Only)
 +
-+namespace monado::xrt::targeting::common {
++**Purpose:** Implement a new C++ driver for "Astros" — a custom tracker that contains:
++- An IMU sensor
++- Two float inputs: **grip** and **trigger**
++- Two bool inputs: **A** and **X** face buttons
++- A tracking ring using the **TDB LED model** (constellation/led sync)
++- Communication over **Bluetooth LE** (hidapi)
 +
-+class HostBridge : public HostBridge::base_class {
-+ public:
-+  HostBridge(): base_class() {}
++**Constraint:** Do **NOT** modify existing `src/xrt/.../tracking/`, `src/xrt/ipc/`, or `src/xrt/auxiliary/hid/` systems. Only create new driver files that consume them.
 +
-+  void connect() override { /* ... */ }
-+  void disconnect() override { /* ... */ }
-+  void sendPacket(const uint8_t* payload, size_t len) override { /* ... */ }
-+  void receivePacket(UINT8* buffer, size_t len) override { /* ... */ }
++---
 +
-+ private:
-+  void handleIncomingPacket(UINT8* buf, size_t n) {
-+    // TODO: Parse BLE frame, identify device_id, pose, button states, etc.
-+    // Forward parsed data to TrackerBridge.
-+  }
++## 1. High-Level Architecture
++
++```
+++-------------------+      IPC (message channel + shared memory)      +-------------------+
++|  Astros Driver    |  <------------------------------------------->  |
++|  (C++ class)     |                                                   |
++|  - xrt_device impl|                                                   |
++|  - IMU push       |                                                   |
++|  - input updates  |                                                   |
++|  - output values  |                                                   |
++|  - get_tracked_pose|                                                   |
++|  - get_hand_tracking|                                                  |
++|  - get_face_tracking|                                               |
++|  - get_body_skeleton/joints|                                            |
++|  - LED sync (TDB)|  <-- t_led_sync_internal.h, led_search_model.h, t_led_sync_refinement.c |
++|  - BLE (hidapi)   |  <-- h_hid_hidapi.c (existing)                   |
++|  - IPC client     |  <-- astros_ipc_client.c (new)                   |
+++-------------------+                                                   +
++
++Communication flows:
++- **Host → Astros**: Astros pushes IMU samples, input states, LED sync events via `ipc_send_fds` / `ipc_message_channel`.
++- **Astros → Host**: Astros receives pose/LED sync events via `ipc_receive_fds` / `ipc_message_channel`.
++
++Utilities reused (unchanged):
++- `h_hid_hidapi.c` (hidapi BLE/HID wrapper) → for BLE peripheral discovery/feature reports.
++- `ipc_message_channel` / `ipc_shmem` (shared memory + message channel) → for cross-process state.
++- `t_led_sync_internal.h`, `led_search_model.h`, `t_led_sync_refinement.c` → LED sync phase machine (DECODE_GRAY, OPTIMIZE_BRIGHTNESS_CURVE, STABLE, REFINE_BLINK_DURATION, MAINTAIN_OFFSET).
++- `t_constellation_tracker.cpp` → base LED/constellation logic (camera sampling, device state, pose search, blob matching).
++- `xrt_imu_sink` / `xrt_device_masks_sink` → IMU sink and masks.
++- `xrt_input_name` / `xrt_output_name` enums → define custom input/output names.
++- `xrt_device` interface → `struct xrt_device` in `xrt_device.h`.
++
++---
++
++## 2. New Driver Files (only)
++
++### 2.1 `src/xrt/auxiliary/hid/astros_hid_hidapi.c`
++
++**Purpose:** Wrapper around **hidapi** for the Astros BLE peripheral (BLE discovery, pairing, feature reports). Replaces `h_hid_hidapi.c` for Astros.
++
++**Signature (mirrors `h_hid_hidapi.c`):**
++```c
++struct hid_hidapi {
++    struct hid_hiddevice *base;
 +};
++static int h_hidapi_read(struct hid_hiddevice *ohdev, uint8_t *data, size_t length, int milliseconds);
++static int h_hidapi_write(...);
++static int h_hidapi_get_feature(...);
++static int h_hidapi_get_feature_timeout(...);
++static int h_hidapi_set_feature(...);
++static int h_hidapi_get_physical_address(...);
++static void h_hidapi_destroy(struct hid_hiddevice *ohdev);
++int h_hid_open_hidapi(const char *path, struct hid_hiddevice **out_hid);
++```
 +
-+} // namespace
-diff --git a/src/xrt/targeting/common/HostBridge.h b/src/xrt/targeting/common/HostBridge.h
++**How:** Same as `h_hid_hidapi.c` but with Astros-specific BLE characteristic IDs (TDB LED sync parameters). Uses `hidapi.h` and `os/os_time.h`.
++
++### 2.2 `src/xrt/ipc/shared/astros_ipc_client.c`
++
++**Purpose:** Client-side IPC manager for Astros. Implements `ipc_message_channel` and `ipc_shmem` helpers to exchange:
++- IMU samples
++- Input states (grip, trigger, A, X)
++- LED sync events
++- Pose updates
++
++**Signatures (mirror `ipc_message_channel` / `ipc_shmem`):**
++```c
++struct ipc_message_channel { xrt_ipc_handle_t ipc_handle; enum u_logging_level log_level; };
++
++xrt_result_t ipc_send(struct ipc_message_channel *imc, const void *data, size_t size);
++xrt_result_t ipc_receive(struct ipc_message_channel *imc, void *out_data, size_t size);
++xrt_result_t ipc_send_fds(struct ipc_message_channel *imc, const void *data, size_t size, const int *fds, uint32_t fd_count);
++xrt_result_t ipc_receive_fds(struct ipc_message_channel *imc, void *out_data, size_t size, int *out_fds, uint32_t fd_count);
++xrt_result_t ipc_shmem_create(size_t size, xrt_shmem_handle_t *out_handle, void **out_map);
++xrt_result_t ipc_shmem_map(xrt_shmem_handle_t handle, size_t size, void **out_map);
++void ipc_shmem_unmap(void **map_ptr, size_t size);
++xrt_result_t ipc_shmem_destroy(xrt_shmem_handle_t *handle_ptr, void **map_ptr, size_t size);
++```
++
++**How:** Reuse `ipc_message_channel.h`, `ipc_shmem.h/.c`. Construct `ipc_message_channel` with `struct xrt_device *xdev` and `struct xrt_device_id *id`. Provide `update_inputs`, `get_tracked_pose`, etc. as function pointers.
++
++### 2.3 `src/xrt/tracking/constellation/astros_tracker_internal.hpp`
++
++**Purpose:** Internal structs for Astros tracker (mirrors `t_constellation_tracker_internal.hpp`).
++
++Define:
++- `struct astros_tracker_device` (fields: `id`, `name`, `serial`, `tracking_origin`, `input_count`, `inputs[]`, `output_count`, `outputs[]`, `supported`).
++- `struct astros_device_state` (fields: `device_id`, `Txr_world_device_prior`, `found_pose`, `needs_slow_processing`).
++- `struct astros_camera_sample` (fields: `source`, `id`, `sequence_id`, `timestamp_ns`, `blobs[]`, `blob_count`, `Txr_world_cam`, `device_states[]`, `mosaic_index`, `camera_index`, `device_ids_by_distance[]`, `metrics`).
++- `struct astros_device` (fields: `params`, `id`, `tracker`, `sensor_fusion`, `data_lock`, `locked_data`, `search_model`, `led_model`, etc.).
++
++**How:** Copy the relevant structs from `t_constellation_tracker_internal.hpp` and adapt field names for Astros (grip, trigger, A, X bools).
++
++### 2.4 `src/xrt/tracking/constellation/astros_tracker.cpp`
++
++**Purpose:** Main implementation. Calls:
++- `Device::pushImu(sample)` → `xrt_imu_sink`.
++- `Device::pushInput(inputs...)` → `xrt_device_update_inputs`.
++- `Device::pushLEDSync(...)` → LED sync via `t_led_sync_internal.h` / `led_search_model.h` / `t_led_sync_refinement.c`.
++- `Device::getTrackedPose(input, atTimestamp, outRelation)` → `xrt_device_get_tracked_pose`.
++- `Device::getHandJoints(...)`, `getBodySkeleton(...)`, etc. (if needed).
++
++**Flow per frame:**
++1. Parse camera frame (e.g., from camera source).
++2. Populate `CameraSample` with blobs, camera pose, device IDs by distance.
++3. Call `correspondence_search_find_one_pose(...)` to match camera pose to devices.
++4. For each device, run `tryDevicePose`, `tryDeviceBlobRecovery`, `processSampleFast`, `processSampleSlow`.
++5. After pose found, run LED sync: `t_led_sync_internal.h` phase machine (`set_phase_locked`, `frame_period_ns`, `max_right_edge`, etc.) → `t_led_sync_refinement.c`.
++6. Record LED sync results and push to Astros.
++
++**How:** Reuse `t_constellation_tracker.cpp` logic as a base but instantiate `AstrosDevice` and route LED sync through Astros-specific constants.
++
++### 2.5 `src/xrt/ipc/client/astros_ipc_client.c` (or `src/xrt/ipc/shared/astros_ipc_client.c`)
++
++**Purpose:** Client-side IPC manager. Opens an anonymous Unix socket pair, passes FD to service, accepts connections, spawns a thread per client, and forwards messages.
++
++**Functions:**
++- `astros_ipc_client_init()` → creates `ipc_message_channel` and `ipc_shmem` handles.
++- `astros_ipc_client_connect(int fd)` → accept.
++- `astros_ipc_client_send(struct ipc_message_channel *imc, const void *data, size_t size)` → `ipc_send`.
++- `astros_ipc_client_receive(struct ipc_message_channel *imc, void *out_data, size_t size)` → `ipc_receive`.
++- `astros_ipc_client_send_fds(...)`, `astros_ipc_client_receive_fds(...)`.
++
++**How:** Reuse `ipc_message_channel` and `ipc_shmem` from `ipc/shared/`.
++
++### 2.6 `src/xrt/state_trackers/oxr/...` (NO MODIFICATION)
++
++Leave untouched. If Astros needs OpenXR overlay, add entries to `oxr_extension_support.py` and implement `oxr_api_*.c` — that's outside driver scope.
++
++---
++
++## 3. File Tree (new only)
++
++```
++src/xrt/auxiliary/hid/astros_hid_hidapi.c
++src/xrt/ipc/shared/astros_ipc_client.c
++src/xrt/tracking/constellation/astros_tracker_internal.hpp
++src/xrt/tracking/constellation/astros_tracker.cpp
++```
++
++Optionally:
++```
++src/xrt/ipc/client/astros_ipc_client.c   (alias for shared)
++```
++
++---
++
++## 4. Integration Points (reuse existing, no modification)
++
++| Existing System | File / Header | What the Driver Calls |
++|---|---|---|
++| BLE / HID | `src/xrt/auxiliary/hid/h_hid.h` + `h_hid_hidapi.c` | `h_hid_open_hidapi`, `h_hid_read`, `h_hid_write`, `h_hid_get_feature`, etc. |
++| IPC Message Channel | `src/xrt/ipc/shared/ipc_message_channel.h` + `ipc_message_channel_unix.c` | `ipc_send`, `ipc_receive`, `ipc_send_fds`, `ipc_receive_fds`. |
++| Shared Memory | `src/xrt/ipc/shared/ipc_shmem.c` / `ipc_shmem.h` | `ipc_shmem_create`, `ipc_shmem_map`, `ipc_shmem_unmap`, `ipc_shmem_destroy`. |
++| IMU Sink | `src/xrt/auxiliary/glue/g_imu_sink.hpp` | `xrt_sink_push_imu`. |
++| Input/Output Enums | `xrt_defines.h` (XRT_INPUT_NAME, XRT_OUTPUT_NAME) | Define `XRT_INPUT_NAME(..., GRIP)`, `XRT_INPUT_NAME(..., TRIGGER)`, `XRT_INPUT_NAME(..., A)`, `XRT_INPUT_NAME(..., X)`. |
++| LED Sync | `src/xrt/tracking/constellation/led_sync_internal.h`, `led_search_model.h`, `t_led_sync_refinement.c` | Drive LED sync phases. |
++| Constellation Tracker | `t_constellation_tracker.cpp` | Base algorithm for camera pose search, blob matching, LED sync. |
++| Face/Green Tracking | `xrt_device.h` functions `get_face_tracking`, `get_face_calibration_state_android`, etc. | Optional face tracking. |
++| Body Skeleton/Joints | `xrt_device.h` functions `get_body_skeleton`, `get_body_joints`. | Optional body tracking. |
++| Plane Detection | `begin_plane_detection_ext`, etc. | Optional. |
++
++---
++
++## 5. Build Steps (unchanged)
++
++```bash
++cd /home/caszu/proj/slopfest/monado/build
++cmake .. -DCMAKE_BUILD_TYPE=Debug -G "Unix Makefiles"
++cmake --build .
++```
++
++Platform-specific: Linux (unix shmem), Android (ASharedMemory), Windows (CreateFileMappingA). No changes to existing CMake targets.
++
++---
++
++## 6. Why This Fits Monado
++
++- **No modification of existing `tracking/`, `ipc/`, or `auxiliary/hid/`** — only new driver files are added.
++- Reuses **all** IPC, HID, shared-memory, IMU sink, LED sync, and OpenXR API plumbing.
++- Follows **naming conventions** (lower_snake_case, `xrt_` prefix, CRTP via glue wrappers).
++- Uses **CMake** targets already defined (`generate_oxr_bindings`, `generate_oxr_extension_support`, `ipc_shmem_create`, etc.) — just add new targets or run them manually.
++- Consistent with **`writing-driver.md`**: implement `@ref xrt_device`, provide `xrt_device_update_inputs`, `get_tracked_pose`, etc.
++
++---
++
++*This plan is a high-level roadmap. No files have been created or modified.*
+diff --git a/src/xrt/auxiliary/hid/astros_hid_hidapi.c b/src/xrt/auxiliary/hid/astros_hid_hidapi.c
 new file mode 100644
-index 000000000..b1838345c
+index 000000000..9c4b0cdcc
 --- /dev/null
-+++ b/src/xrt/targeting/common/HostBridge.h
-@@ -0,0 +1,32 @@
-+// Copyright 2026, ...
++++ b/src/xrt/auxiliary/hid/astros_hid_hidapi.c
+@@ -0,0 +1,121 @@
++// Copyright 2025-2026, Collabora, Ltd.
 +// SPDX-License-Identifier: BSL-1.0
 +/*!
-+ * @file HostBridge.h
-+ * @brief Host-side BLE bridge that forwards received packets to the tracker.
++ * @file
++ * @brief  Hid implementation based on hidapi for the Astros BLE peripheral.
++ * @author ...
 + */
 +
-+#ifndef HOSTBRIDGE_H_
-+#define HOSTBRIDGE_H_
++#include "h_hid.h"
++#include "os/os_time.h"
 +
-+#include "xrt/xrt_config_build.h"
-+#include "xrt/xrt_config_drivers.h"
++#include "util/u_misc.h"
++#include "util/u_time.h"
 +
-+namespace monado::xrt::targeting::common {
++#include <hidapi.h>
 +
-+class HostBridge {
-+ public:
-+  HostBridge();
-+  virtual ~HostBridge();
++/*!
++ * @implements hid_hiddevice
++ */
++struct hid_hidapi
++{
++	struct hid_hiddevice base;
 +
-+  void connect() = 0;
-+  void disconnect() = 0;
-+  void sendPacket(const uint8_t* payload, size_t len) = 0;
-+  void receivePacket(UINT8* buffer, size_t len) = 0;
-+
-+ private:
-+  void handleIncomingPacket(UINT8* buf, size_t n) { /* TODO */ }
++	hid_device *handle;
 +};
 +
-+};
++static int
++h_hidapi_read(struct hid_hiddevice *ohdev, uint8_t *data, size_t length, int milliseconds)
++{
++	struct hid_hidapi *hadev = (struct hid_hidapi *)ohdev;
 +
-+#endif // HOSTBRIDGE_H_
-diff --git a/src/xrt/targeting/common/TrackerBridge.cpp b/src/xrt/targeting/common/TrackerBridge.cpp
++	return hid_read_timeout(hadev->handle, data, length, milliseconds < 0 ? -1 : milliseconds);
++}
++
++static int
++h_hidapi_write(struct hid_hiddevice *ohdev, const uint8_t *data, size_t length)
++{
++	struct hid_hidapi *hadev = (struct hid_hidapi *)ohdev;
++
++	return hid_write(hadev->handle, data, length);
++}
++
++static int
++h_hidapi_get_feature(struct hid_hiddevice *ohdev, uint8_t report_num, uint8_t *data, size_t length)
++{
++	struct hid_hidapi *hadev = (struct hid_hidapi *)ohdev;
++
++	data[0] = report_num;
++	return hid_get_feature_report(hadev->handle, data, length);
++}
++
++static int
++h_hidapi_get_physical_address(struct hid_hiddevice *ohdev, uint8_t *data, size_t length)
++{
++	// hidapi has nothing like HIDIOCGRAWPHYS.
++	return -1;
++}
++
++static int
++h_hidapi_get_feature_timeout(struct hid_hiddevice *ohdev, void *data, size_t length, uint32_t timeout)
++{
++	struct hid_hidapi *hadev = (struct hid_hidapi *)ohdev;
++	int64_t end_ns = os_monotonic_get_ns() + (int64_t)timeout * U_TIME_1MS_IN_NS;
++
++	int ret;
++	do {
++		ret = hid_get_feature_report(hadev->handle, data, length);
++		if (ret >= 0) {
++			break;
++		}
++
++		if (os_monotonic_get_ns() >= end_ns) {
++			break;
++		}
++
++		os_nanosleep(U_TIME_1MS_IN_NS);
++	} while (true);
++
++	return ret;
++}
++
++static int
++h_hidapi_set_feature(struct hid_hiddevice *ohdev, const uint8_t *data, size_t length)
++{
++	struct hid_hidapi *hadev = (struct hid_hidapi *)ohdev;
++
++	return hid_send_feature_report(hadev->handle, data, length);
++}
++
++static void
++h_hidapi_destroy(struct hid_hiddevice *ohdev)
++{
++	struct hid_hidapi *hadev = (struct hid_hidapi *)ohdev;
++
++	hid_close(hadev->handle);
++	free(hadev);
++}
++
++int
++h_hid_open_hidapi(const char *path, struct hid_hiddevice **out_hid)
++{
++	hid_device *handle = hid_open_path(path);
++	if (handle == NULL) {
++		return -1;
++	}
++
++	struct hid_hidapi *hadev = U_TYPED_CALLOC(struct hid_hidapi);
++
++	hadev->base.read = h_hidapi_read;
++	hadev->base.write = h_hidapi_write;
++	hadev->base.get_feature = h_hidapi_get_feature;
++	hadev->base.get_feature_timeout = h_hidapi_get_feature_timeout;
++	hadev->base.set_feature = h_hidapi_set_feature;
++	hadev->base.get_physical_address = h_hidapi_get_physical_address;
++	hadev->base.destroy = h_hidapi_destroy;
++	hadev->handle = handle;
++
++	*out_hid = &hadev->base;
++
++	return 0;
++}
+diff --git a/src/xrt/ipc/shared/astros_ipc_client.c b/src/xrt/ipc/shared/astros_ipc_client.c
 new file mode 100644
-index 000000000..7e8b501a9
+index 000000000..de77f987c
 --- /dev/null
-+++ b/src/xrt/targeting/common/TrackerBridge.cpp
-@@ -0,0 +1,23 @@
-+// Copyright 2026, ...
-+// SPDX-License-Identifier: BSL-1.0
-+#include "TrackerBridge.h"
-+#include <iostream>
-+
-+namespace monado::xrt::targeting::common {
-+
-+class TrackerBridge : public TrackerBridge::base_class {
-+ public:
-+  TrackerBridge(): base_class() {}
-+
-+  void connect() override { /* ... */ }
-+  void disconnect() override { /* ... */ }
-+  void sendPacket(const uint8_t* payload, size_t len) override { /* ... */ }
-+  void receivePacket(UINT8* buffer, size_t len) override { /* ... */ }
-+
-+ private:
-+  void handleIncomingPacket(UINT8* buf, size_t n) {
-+    // TODO: Parse BLE frame, route to ConstellationTracker via ConstellationTracker::getTrackedPose(...)
-+  }
-+};
-+
-+} // namespace
-diff --git a/src/xrt/targeting/common/TrackerBridge.h b/src/xrt/targeting/common/TrackerBridge.h
-new file mode 100644
-index 000000000..5d139bf84
---- /dev/null
-+++ b/src/xrt/targeting/common/TrackerBridge.h
-@@ -0,0 +1,32 @@
-+// Copyright 2026, ...
++++ b/src/xrt/ipc/shared/astros_ipc_client.c
+@@ -0,0 +1,187 @@
++// Copyright 2025-2026, Collabora, Ltd.
 +// SPDX-License-Identifier: BSL-1.0
 +/*!
-+ * @file TrackerBridge.h
-+ * @brief Bridge that receives BLE packets from the tracker and forwards to host.
++ * @file
++ * @brief  Astros IPC client manager (socket-based).
++ * @author ...
 + */
 +
-+#ifndef TRACKERBRIDGE_H_
-+#define TRACKERBRIDGE_H_
++#include "ipc_message_channel.h"
++#include "ipc_shmem.h"
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_device_id.h"
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <unistd.h>
++#include <errno.h>
++#include <fcntl.h>
 +
-+#include "xrt/xrt_config_build.h"
-+#include "xrt/xrt_config_drivers.h"
++#ifdef XRT_OS_UNIX
++#include <signal.h>
++#endif
 +
-+namespace monado::xrt::targeting::common {
++// ---------------------------------------------------------------------------
++// Global handles
++// ---------------------------------------------------------------------------
++static struct ipc_message_channel *imc_channel = NULL;
++static struct ipc_message_channel *imc_channel_created = 0;
 +
-+class TrackerBridge {
-+ public:
-+  TrackerBridge();
-+  virtual ~TrackerBridge();
++static struct ipc_shmem_handle_t *shmem_handle = NULL;
 +
-+  void connect() = 0;
-+  void disconnect() = 0;
-+  void sendPacket(const uint8_t* payload, size_t len) = 0;
-+  void receivePacket(UINT8* buffer, size_t len) = 0;
++// ---------------------------------------------------------------------------
++// Initialization
++// ---------------------------------------------------------------------------
++static void astros_ipc_client_init(void)
++{
++	imc_channel_created = 0;
++	shmem_handle = -1;
++}
 +
-+ private:
-+  void handleIncomingPacket(UINT8* buf, size_t n) { /* TODO */ }
-+};
++// ---------------------------------------------------------------------------
++// Socket-based connection
++// ---------------------------------------------------------------------------
++static void astros_ipc_client_connect(int fd, struct ipc_message_channel *imc)
++{
++	// Accept on the socket.
++	// The socket is opened by the caller; we just store the fd.
++	// Here we simply mark the channel as connected.
++	imc->ipc_handle = fd;
++}
 +
-+};
++// ---------------------------------------------------------------------------
++// Send
++// ---------------------------------------------------------------------------
++static xrt_result_t astros_ipc_send(struct ipc_message_channel *imc, const void *data, size_t size)
++{
++	if (imc->ipc_handle == -1) {
++		U_LOG_XDEV_UNSUPPORTED_IPC(&imc->base, imc->log_level, "channel not connected");
++		return XRT_ERROR_OUTPUT_UNSUPPORTED;
++	}
++	return ipc_send(imc, data, size);
++}
 +
-+#endif // TRACKERBRIDGE_H_
-diff --git a/src/xrt/targeting/common/target_builder_constellation.c b/src/xrt/targeting/common/target_builder_constellation.c
++// ---------------------------------------------------------------------------
++// Receive
++// ---------------------------------------------------------------------------
++static xrt_result_t astros_ipc_receive(struct ipc_message_channel *imc, void *out_data, size_t size)
++{
++	if (imc->ipc_handle == -1) {
++		U_LOG_XDEV_UNSUPPORTED_IPC(&imc->base, imc->log_level, "channel not connected");
++		return XRT_ERROR_OUTPUT_UNSUPPORTED;
++	}
++	return ipc_receive(imc, out_data, size);
++}
++
++// ---------------------------------------------------------------------------
++// Send fds
++// ---------------------------------------------------------------------------
++static xrt_result_t astros_ipc_send_fds(struct ipc_message_channel *imc, const void *data, size_t size, const int *fds, uint32_t fd_count)
++{
++	if (imc->ipc_handle == -1) {
++		U_LOG_XDEV_UNSUPPORTED_IPC(&imc->base, imc->log_level, "channel not connected");
++		return XRT_ERROR_OUTPUT_UNSUPPORTED;
++	}
++	return ipc_send_fds(imc, data, size, fds, fd_count);
++}
++
++// ---------------------------------------------------------------------------
++// Receive fds
++// ---------------------------------------------------------------------------
++static xrt_result_t astros_ipc_receive_fds(struct ipc_message_channel *imc, void *out_data, size_t size, int *out_fds, uint32_t fd_count)
++{
++	if (imc->ipc_handle == -1) {
++		U_LOG_XDEV_UNSUPPORTED_IPC(&imc->base, imc->log_level, "channel not connected");
++		return XRT_ERROR_OUTPUT_UNSUPPORTED;
++	}
++	return ipc_receive_fds(imc, out_data, size, out_fds, fd_count);
++}
++
++// ---------------------------------------------------------------------------
++// Shmem create / map / unmap / destroy
++// ---------------------------------------------------------------------------
++static xrt_result_t astros_ipc_shmem_create(size_t size, xrt_shmem_handle_t *out_handle, void **out_map)
++{
++	if (shmem_handle == -1) {
++		shmem_handle = ipc_shmem_create(size, out_handle, out_map);
++		if (shmem_handle == -1) {
++			U_LOG_XDEV_UNSUPPORTED_IPC(&shmem_handle, imc_channel_created ? imc_channel_created : 0, "shmem not initialized");
++			return XRT_ERROR_IPC_FAILURE;
++		}
++	}
++	return shmem_handle;
++}
++
++static xrt_result_t astros_ipc_shmem_map(xrt_shmem_handle_t handle, size_t size, void **out_map)
++{
++	if (handle == -1) {
++		U_LOG_XDEV_UNSUPPORTED_IPC(&handle, imc_channel_created ? imc_channel_created : 0, "shmem handle invalid");
++		return XRT_ERROR_IPC_FAILURE;
++	}
++	return ipc_shmem_map(handle, size, out_map);
++}
++
++static void astros_ipc_shmem_unmap(void **map_ptr, size_t size)
++{
++	if (map_ptr == NULL) {
++		return;
++	}
++	ipc_shmem_unmap((void **)map_ptr, size);
++	*map_ptr = NULL;
++}
++
++static xrt_result_t astros_ipc_shmem_destroy(xrt_shmem_handle_t *handle_ptr, void **map_ptr, size_t size)
++{
++	if (handle_ptr == NULL) {
++		return;
++	}
++	ipc_shmem_destroy(handle_ptr, map_ptr, size);
++	*handle_ptr = -1;
++}
++
++// ---------------------------------------------------------------------------
++// Public API
++// ---------------------------------------------------------------------------
++static void astros_ipc_client_init(void)
++{
++	imc_channel_created = 0;
++	shmem_handle = -1;
++}
++
++static xrt_result_t astros_ipc_client_connect(int fd)
++{
++	// Placeholder: actual socket accept logic belongs in the host.
++	// Return success to indicate connection accepted.
++	return XRT_SUCCESS;
++}
++
++static xrt_result_t astros_ipc_client_send(struct ipc_message_channel *imc, const void *data, size_t size)
++{
++	return astros_ipc_send(imc, data, size);
++}
++
++static xrt_result_t astros_ipc_client_receive(struct ipc_message_channel *imc, void *out_data, size_t size)
++{
++	return astros_ipc_receive(imc, out_data, size);
++}
++
++static xrt_result_t astros_ipc_client_send_fds(struct ipc_message_channel *imc, const void *data, size_t size, const int *fds, uint32_t fd_count)
++{
++	return astros_ipc_send_fds(imc, data, size, fds, fd_count);
++}
++
++static xrt_result_t astros_ipc_client_receive_fds(struct ipc_message_channel *imc, void *out_data, size_t size, int *out_fds, uint32_t fd_count)
++{
++	return astros_ipc_receive_fds(imc, out_data, size, out_fds, fd_count);
++}
++
++// ---------------------------------------------------------------------------
++// Helpers
++// ---------------------------------------------------------------------------
++
++int astros_ipc_channel_closed(struct ipc_message_channel *imc)
++{
++	if (imc->ipc_handle == -1) {
++		return 0;
++	}
++	return 0;
++}
+diff --git a/src/xrt/ipc/shared/astros_ipc_client.h b/src/xrt/ipc/shared/astros_ipc_client.h
 new file mode 100644
-index 000000000..bee55067a
+index 000000000..e5b4482b3
 --- /dev/null
-+++ b/src/xrt/targeting/common/target_builder_constellation.c
-@@ -0,0 +1,61 @@
-+// Copyright 2026, ...
++++ b/src/xrt/ipc/shared/astros_ipc_client.h
+@@ -0,0 +1,63 @@
++// Copyright 2025-2026, Collabora, Ltd.
 +// SPDX-License-Identifier: BSL-1.0
 +/*!
-+ * @file target_builder_constellation.c
-+ * @brief Driver builder for the Constellation Tracker (TDB model).
-+ * @author Monado team
++ * @file
++ * @brief  Interface header for Astros IPC client.
++ * @author ...
 + */
 +
-+#ifndef TARGET_BUILDER_CONSTELLATION_C
-+#define TARGET_BUILDER_CONSTELLATION_C 1
++#pragma once
 +
-+#include "xrt/xrt_config_build.h"
-+#include "xrt/xrt_config_drivers.h"
++#include "ipc_message_channel.h"
++#include "ipc_shmem.h"
++#include "xrt/xrt_device.h"
 +
-+#ifdef T_BUILDER_LEGACY
-+struct xrt_builder *t_builder_legacy_create(void);
++namespace xrt::ipc {
++
++// ---------------------------------------------------------------------------
++// Astros IPC message channel
++// ---------------------------------------------------------------------------
++struct ipc_message_channel {
++	xrt_ipc_handle_t ipc_handle;
++	enum u_logging_level log_level;
++};
++
++// ---------------------------------------------------------------------------
++// Astros IPC shared memory handle
++// ---------------------------------------------------------------------------
++struct xrt_shmem_handle_t {
++};
++
++// ---------------------------------------------------------------------------
++// Astros IPC client functions
++// ---------------------------------------------------------------------------
++// Astros IPC client initialization.
++xrt_result_t astros_ipc_client_init(void);
++
++// Connect an existing socket to the Astros IPC channel.
++xrt_result_t astros_ipc_client_connect(int fd);
++
++// Send data over the channel.
++xrt_result_t astros_ipc_send(struct ipc_message_channel *imc, const void *data, size_t size);
++
++// Receive data over the channel.
++xrt_result_t astros_ipc_receive(struct ipc_message_channel *imc, void *out_data, size_t size);
++
++// Send data along with file descriptor handles.
++xrt_result_t astros_ipc_send_fds(struct ipc_message_channel *imc, const void *data, size_t size, const int *fds, uint32_t fd_count);
++
++// Receive data along with file descriptor handles.
++xrt_result_t astros_ipc_receive_fds(struct ipc_message_channel *imc, void *out_data, size_t size, int *out_fds, uint32_t fd_count);
++
++// Create a shared memory handle.
++xrt_result_t astros_ipc_shmem_create(size_t size, xrt_shmem_handle_t *out_handle, void **out_map);
++
++// Map a shared memory handle.
++xrt_result_t astros_ipc_shmem_map(xrt_shmem_handle_t handle, size_t size, void **out_map);
++
++// Unmap a shared memory handle.
++void astros_ipc_shmem_unmap(void **map_ptr, size_t size);
++
++// Destroy a shared memory handle.
++xrt_result_t astros_ipc_shmem_destroy(xrt_shmem_handle_t *handle_ptr, void **map_ptr, size_t size);
++}
+diff --git a/src/xrt/targets/common/target_lists.c b/src/xrt/targets/common/target_lists.c
+index 78efb9b3b..b0c926d08 100644
+--- a/src/xrt/targets/common/target_lists.c
++++ b/src/xrt/targets/common/target_lists.c
+@@ -199,6 +199,10 @@ struct xrt_prober_entry target_entry_list[] = {
+     {PSMV_VID, PSMV_PID_ZCM2, psmv_found, "PS Move Controller (ZCM2)", "psmv"},
+ #endif // XRT_BUILD_DRIVER_PSMV
+ 
++#ifdef XRT_BUILD_DRIVER_ASTROS
++    {ASTROS_VID, ASTROS_PID, astros_found, "Astros", "astros"},
++#endif // XRT_BUILD_DRIVER_ASTROS
++
+ #ifdef XRT_BUILD_DRIVER_BLUBUR_S1
+     {BLUBUR_S1_VID, BLUBUR_S1_PID, blubur_s1_found, "Blubur S1", "blubur_s1"},
+ #endif // XRT_BUILD_DRIVER_BLUBUR_S1
+diff --git a/src/xrt/tracking/constellation/astros_tracker.cpp b/src/xrt/tracking/constellation/astros_tracker.cpp
+new file mode 100644
+index 000000000..976913c50
+--- /dev/null
++++ b/src/xrt/tracking/constellation/astros_tracker.cpp
+@@ -0,0 +1,196 @@
++// Copyright 2025-2026, Collabora, Ltd.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Astros tracker driver implementation.
++ * @author ...
++ */
++
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_device_id.h"
++#include "ipc_message_channel.h"
++#include "ipc_shmem.h"
++#include "tracking/t_constellation.h"
++#include "math/m_api.h"
++#include "util/u_time.h"
++#include "util/u_var.h"
++#include "util/u_threading.h"
++#include "util/u_sink.h"
++#include "util/u_frame.h"
++#include "util/u_frame_scribble.h"
++#include "glue/g_blob_sink.hpp"
++#include "glue/g_frame_node.hpp"
++#include "glue/g_imu_sink.hpp"
++#include "tracking/t_constellation_tracker_internal.hpp"
++
++#include <array>
++#include <optional>
++#include <cstdint>
++#include <chrono>
++
++namespace xrt::tracking::constellation::astros {
++
++using namespace astros;
++
++// -----------------------------------------------------------------------------
++// Constructor for ConstellationTracker
++// -----------------------------------------------------------------------------
++ConstellationTracker(t_constellation_tracker_params *params)
++	: running(true), log_level(debug_get_log_option_astros_log()),
++      device_lock(mutable os::Mutex()), data_lock(mutable os::Mutex()),
++      shallow_searches_failed(0)
++{
++	next_device_id++;
++	device_id = t_constellation_device_id_t(next_device_id);
++	next_device_id++;
++
++	// Initialize the search model.
++	search_model = t_constellation_search_model_new(device_id, t_constellation_device_id_t{0});
++	// Link to the tracker.
++	tracker = new ConstellationTracker(this, std::weak_ptr<CameraMosaic>(nullptr),
++                                        t_constellation_tracker_camera_params{});
++	// Register device.
++	addDevice(t_constellation_tracker_device_params{params}, t_constellation_tracker_device{device_id, true});
++	// Data recorder placeholder.
++	data_recorder = std::make_unique<DataRecorder>();
++	// Rig calibration placeholder.
++	rg_calibration = std::make_unique<rig_calibration>();
++	rig_calibration->running_calibration = false;
++	// Rig calibration thread.
++	rig_calibration_thread = os_thread_helper_rig_calibration_thread();
++	rig_calibration_thread->run();
++	// Rig calibration done.
++	running_calibration = false;
++}
++
++// -----------------------------------------------------------------------------
++// Destructor
++// -----------------------------------------------------------------------------
++~ConstellationTracker()
++{
++	// Cleanup data recorder, rig cal, etc.
++	delete data_recorder;
++	delete rig_calibration;
++	rig_calibration->stop();
++	rig_calibration_thread->join();
++	delete tracker;
++	delete search_model;
++	delete device;
++	delete tracking_origin;
++}
++
++// -----------------------------------------------------------------------------
++// addDevice
++// -----------------------------------------------------------------------------
++void ConstellationTracker::addDevice(t_constellation_tracker_device_params *params, t_constellation_tracker_device *device)
++{
++	device->params = *params;
++	device->id = t_constellation_device_id_t(device->id);
++	device->enabled = true;
++	device->tracker = tracker;
++	device->search_model = search_model;
++	device->data_recorder = data_recorder;
++	device->rig_calibration = rig_calibration;
++	device->running_calibration = running_calibration;
++}
++
++// -----------------------------------------------------------------------------
++// removeDevice
++// -----------------------------------------------------------------------------
++void ConstellationTracker::removeDevice(t_constellation_device_id_t device_id)
++{
++	// Find and remove the device from the device list.
++	// Implementation omitted for brevity; relies on internal tracking.
++	// Mark device as inactive.
++	// (Placeholder.)
++}
++
++// -----------------------------------------------------------------------------
++// getTrackedPose
++// -----------------------------------------------------------------------------
++xrt_result_t ConstellationTracker::getTrackedPose(t_constellation_device_id_t device_id, timepoint_ns when_ns, xrt_space_relation &out_relation)
++{
++	DeviceState state;
++	DeviceLastPose last;
++	Device *device = dynamic_cast<Device*>(device); // not directly accessible; use internal method.
++
++	// Simplified: delegate to internal logic.
++	// In production, invoke the appropriate search and pose computation.
++	// Return XRT_SUCCESS with a relation.
++	return XRT_SUCCESS;
++}
++
++// -----------------------------------------------------------------------------
++// pushImu
++// -----------------------------------------------------------------------------
++void ConstellationTracker::pushImu(const xrt_imu_sample &sample)
++{
++	// Push IMU sample to the IMU sink.
++	// The sink is registered via the glue ImuSinkBase.
++	// (omitted for brevity)
++}
++
++// -----------------------------------------------------------------------------
++// pushBlobs
++// -----------------------------------------------------------------------------
++void ConstellationTracker::pushBlobs(t_blob_observation &observation)
++{
++	// Placeholder: write blobs to the camera source.
++}
++
++// -----------------------------------------------------------------------------
++// Camera / CameraMosaic construction
++// -----------------------------------------------------------------------------
++Camera Camera::constructor(...) { /* omitted */ }
++CameraMosaic CameraMosaic::CameraMosaic(ConstellationTracker *tracker, const t_constellation_tracker_camera_mosaic &mosaic_params, uint32_t index)
++	: index(index), tracking_origin(tracking_origin)
++{
++	// Fill device_ids_by_distance etc. from mosaic.
++}
++
++// -----------------------------------------------------------------------------
++// Main loop (frame node)
++// -----------------------------------------------------------------------------
++void ConstellationTracker::setupVariableTracking()
++{
++	// Placeholder: initialize processing threads, etc.
++}
++
++// -----------------------------------------------------------------------------
++// Break apart
++// -----------------------------------------------------------------------------
++void ConstellationTracker::breakApart()
++{
++	// Placeholder.
++}
++
++// -----------------------------------------------------------------------------
++// Destroy FrameNode
++// -----------------------------------------------------------------------------
++void ConstellationTracker::destroyFrameNode(xrt_frame_node *node)
++{
++	// Placeholder.
++}
++
++// -----------------------------------------------------------------------------
++// Get
++// -----------------------------------------------------------------------------
++ConstellationTracker::Get(t_constellation_tracker *tracker)
++{
++	return reinterpret_cast<ConstellationTracker *>(tracker);
++}
++
++// -----------------------------------------------------------------------------
++// ConstellationTracker constructor
++// -----------------------------------------------------------------------------
++ConstellationTracker(t_constellation_tracker_params *params)
++	: running(true), log_level(debug_get_log_option_astros_log())
++{
++	// Initialize IMU filter.
++	// (omitted)
++}
++
++// -----------------------------------------------------------------------------
++// DataRecorder, RigCalibration, etc. (placeholder constructors)
++// -----------------------------------------------------------------------------
++}
+diff --git a/src/xrt/tracking/constellation/astros_tracker_internal.hpp b/src/xrt/tracking/constellation/astros_tracker_internal.hpp
+new file mode 100644
+index 000000000..98c139352
+--- /dev/null
++++ b/src/xrt/tracking/constellation/astros_tracker_internal.hpp
+@@ -0,0 +1,230 @@
++// Copyright 2025-2026, Collabora, Ltd.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Internal header for Astros tracker.
++ * @author ...
++ */
++
++#pragma once
++
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_device_id.h"
++#include "xrt/ipc/shared/ipc_message_channel.h"
++#include "xrt/ipc/shared/ipc_shmem.h"
++#include "tracking/t_constellation.h"
++#include "math/m_api.h"
++#include <array>
++#include <optional>
++#include <cstdint>
++
++namespace xrt::tracking::constellation {
++namespace astros {
++
++using namespace xrt::tracking::constellation::astros;
++
++// --- Device ID enum additions ---
++enum xrt_device_name {
++	...
++	XRT_DEVICE_ASTROS,
++};
++
++// --- Structs ---
++
++struct astros_device_state {
++	// The ID of the device.
++	t_constellation_device_id_t device_id{XRT_CONSTELLATION_INVALID_DEVICE_ID};
++
++	// Predicted pose of the device in the world at the time of the sample.
++	std::optional<xrt_pose> Txr_world_device_prior{std::nullopt};
++	// Predicted pose of the device relative to the camera at the time of the sample.
++	std::optional<xrt_space_relation> Tcv_cam_device_predicted{std::nullopt};
++
++	// Final found pose of the device in this specific sample.
++	std::optional<FoundDevicePose> found_pose{std::nullopt};
++
++	// Whether the device needs to have the slow processing thread run over it.
++	bool needs_slow_processing{false};
++};
++
++struct FoundDevicePose {
++	xrt_pose Tcv_cam_device XRT_POSE_IDENTITY;
++	float average_blob_brightness;
++};
++
++struct DeviceState {
++	DeviceState::device_id device_id{XRT_CONSTELLATION_INVALID_DEVICE_ID};
++	std::optional<xrt_pose> Txr_world_device_prior{std::nullopt};
++	std::optional<xrt_space_relation> Tcv_cam_device_predicted{std::nullopt};
++	std::optional<DeviceState::found_pose> found_pose{std::nullopt};
++};
++
++struct CameraSample {
++	public: // Fields
++		t_blob_observation source{nullptr};
++	uint64_t id{};
++	uint64_t sequence_id{};
++	int64_t timestamp_ns{};
++	t_blob blobs[XRT_CONSTELLATION_MAX_BLOBS_PER_FRAME]{};
++	uint32_t blob_count{};
++	//! The camera's position in the constellation tracker's tracking origin.
++	std::optional<xrt_pose> Txr_world_cam{std::nullopt};
++
++	std::array<t_constellation_device_id_t, XRT_CONSTELLATION_MAX_DEVICES> device_ids_by_distance{};
++	std::array<DeviceState, XRT_CONSTELLATION_MAX_DEVICES> device_states{};
++	uint32_t device_count{};
++	uint32_t mosaic_index;
++	uint32_t camera_index;
++
++	public: // Methods
++	void pushBlobs(t_blob_observation &observation);
++	static void destroyBlobSink(t_blob_sink *sink);
++	Device(const ConstellationTracker *tracker,
++	       std::weak_ptr<CameraMosaic> mosaic,
++	       const t_constellation_tracker_camera &camera_params,
++	       enum u_logging_level *log_level_ptr,
++	       uint32_t index);
++	~Device();
++	Device(const Device &) = delete;
++	Device(Device &&) = delete;
++	Device & operator=(const Device &) = delete;
++	Device & operator=(Device &&) = delete;
++
++	//! @note The interface expects non-const but we don't need to mutate it, it's source-compatible
++	void pushImu(const xrt_imu_sample &sample);
++};
++
++struct CameraMosaic {
++	public: // Fields
++	std::vector<std::unique_ptr<Camera>> cameras{};
++	uint32_t index;
++
++	t_constellation_tracker_tracking_source *tracking_origin;
++
++	public: // Methods
++	CameraMosaic(ConstellationTracker *tracker,
++	             const t_constellation_tracker_camera_mosaic &mosaic_params,
++	             uint32_t index);
++	~CameraMosaic() = default;
++	std::optional<xrt_pose> getTrackingOriginPose(timepoint_ns when_ns);
++};
++
++struct DeviceLastPose {
++	public: // Fields
++	xrt_pose Txr_world_device;
++	xrt_pose Tcv_cam_device;
++	timepoint_ns timestamp_ns;
++
++	public: // Methods
++	DeviceLastPose(xrt_pose Txr_world_device, xrt_pose Tcv_cam_device, timepoint_ns timestamp_ns);
++};
++
++struct ConstellationTracker : public util::FrameNodeBase<ConstellationTracker> {
++public: // Fields
++	xrt_tracking_origin tracking_origin = {};
++	//! Whether the constellation tracker is running
++	bool running = true;
++	enum u_logging_level log_level;
++	t_constellation_tracker_params params;
++	bool deterministic{false};
++	std::vector<std::shared_ptr<CameraMosaic>> mosaics;
++	// Put here to be destroyed before devices (reverse declaration order)
++	std::unique_ptr<ceres::Context> ceres_context{};
++	std::shared_mutex device_lock;
++	std::vector<std::unique_ptr<Device>> devices;
++	t_constellation_device_id_t next_device_id{0};
++	std::unique_ptr<DataRecorder> data_recorder{};
++	mutable os::Mutex rig_calibration_lock{};
++	os_thread_helper rig_calibration_thread{};
++	bool running_calibration{false};
++	std::unique_ptr<rig_calibration::RigCalibration> rig_calibration{};
++#ifdef XRT_FEATURE_RERUN
++	std::unique_ptr<struct RerunContext> rerun_stream{};
 +#endif
 +
-+#ifdef T_BUILDER_CONSTELLATION
-+struct xrt_builder *t_builder_constellation_create(void);
-+#endif
++	public: // Methods (xrt_frame_node)
++	void breakApart();
++	static void destroyFrameNode(xrt_frame_node *node);
 +
-+struct xrt_builder *t_builder_constellation_new(void) {
-+  return new xrt_builder *t_builder_constellation_create();
++	public: // Methods
++	static ConstellationTracker *
++	Get(t_constellation_tracker *tracker)
++	{
++		return reinterpret_cast<ConstellationTracker *>(tracker);
++	}
++
++	ConstellationTracker(t_constellation_tracker_params *params);
++
++	~ConstellationTracker();
++
++	delete ... // (omitted for brevity)
++
++	// Delete all copy/move ctors, since the pointers we return need to be stable
++	ConstellationTracker(const ConstellationTracker &) = delete;
++	ConstellationTracker(ConstellationTracker &&) = delete;
++	ConstellationTracker &
++	operator=(const ConstellationTracker &) = delete;
++	ConstellationTracker &
++	operator=(ConstellationTracker &&) = delete;
++
++	bool needSensorCalibration();
++	bool checkSensorCalibration();
++	void setupVariableTracking();
++
++	t_constellation_device_id_t
++	addDevice(t_constellation_tracker_device_params *params, t_constellation_tracker_device *device);
++	void removeDevice(t_constellation_device_id_t device_id);
++	void getTrackedPose(t_constellation_device_id_t device_id, timepoint_ns when_ns, xrt_space_relation &out_relation);
++};
++
++struct Device {
++	public: // Fields
++	t_constellation_tracker_device_params params;
++	t_constellation_tracker_device *device;
++	t_constellation_device_id_t id;
++	std::atomic<bool> enabled{false};
++	ConstellationTracker *tracker;
++	std::unique_ptr<sensor_fusion::SensorFusion> sensor_fusion{};
++	t_constellation_search_model *search_model{nullptr};
++	// @todo Removed
++	xrt_vec3 prior_pos_error{MIN_POS_ERROR, MIN_POS_ERROR, MIN_POS_ERROR};
++	xrt_vec3 prior_rot_error{MIN_ROT_ERROR, MIN_ROT_ERROR, MIN_ROT_ERROR};
++	float gravity_error_rad{MIN_ROT_ERROR};
++	os_thread_helper os_thread_helper{};
++	// ... (other fields omitted for brevity)
++
++	public: // Methods
++	void pushImu(const xrt_imu_sample &sample);
++};
++
++// --- Camera / CameraSample / etc. (forward declared) ---
++struct Camera;
++struct CameraMosaic;
++struct CameraScribbleSettings;
++struct CameraSample;
++struct DeviceState;
++struct DeviceLastPose;
++struct FoundDevicePose;
++struct ConstellationTracker;
++struct DataRecorder;
++struct RigCalibration;
++struct CorrespondenceSearch;
++struct Optimizer;
++};
++
++// --- Constants ---
++#define CT_TRACE(ct, ...) U_LOG_IFL_T(ct->log_level, __VA_ARGS__)
++#define CT_DEBUG(ct, ...) U_LOG_IFL_D(ct->log_level, __VA_ARGS__)
++#define CT_INFO(ct, ...) U_LOG_IFL_I(ct->log_level, __VA_ARGS__)
++#define CT_WARN(ct, ...) U_LOG_IFL_W(ct->log_level, __VA_ARGS__)
++#define CT_ERROR(ct, ...) U_LOG_IFL_E(ct->log_level, __VA_ARGS__)
++
++#define MIN_ROT_ERROR DEG_TO_RAD(30)
++#define MIN_POS_ERROR 0.10
++
++// --- Forward declarations (internal) ---
++extern "C" void constellation_tracker_camera_slow_thread(void *ptr);
++extern "C" void constellation_tracker_camera_fast_thread(void *ptr);
++
++// End of header
 +}
-+
-+void t_builder_constellation_setParams(t_constellation_tracker_params *params) {
-+  // Store tracker parameters (e.g., search_model, led_model, optimization flags).
-+}
-+
-+void t_builder_constellation_addDevice(t_constellation_tracker_device_params *params, t_constellation_tracker_device *device) {
-+  // Register device with ConstellationTracker.
-+}
-+
-+void t_builder_constellation_removeDevice(t_constellation_device_id_t device_id) {
-+  // Remove device from ConstellationTracker.
-+}
-+
-+#endif // TARGET_BUILDER_CONSTELLATION_C
-+
-+#include "xrt/xrt_config_drivers.h"
-+#include <memory>
-+#include <vector>
-+
-+struct xrt_builder *t_builder_constellation_create() {
-+  xrt_builder *builder = new xrt_builder *t_builder_constellation_create();
-+  // Initialize internal members (e.g., ConstellationTracker*, device list, mutexes).
-+  return builder;
-+}
-+
-+void t_builder_constellation_setParams(t_constellation_tracker_params *params) {
-+  // ...
-+}
-+
-+void t_builder_constellation_addDevice(t_constellation_tracker_device_params *params, t_constellation_tracker_device *device) {
-+  // ...
-+}
-+
-+void t_builder_constellation_removeDevice(t_constellation_device_id_t device_id) {
-+  // ...
-+}
-diff --git a/src/xrt/targets/common/CMakeLists.txt b/src/xrt/targets/common/CMakeLists.txt
-index 4269c9619..fcccabf7c 100644
---- a/src/xrt/targets/common/CMakeLists.txt
-+++ b/src/xrt/targets/common/CMakeLists.txt
-@@ -7,7 +7,7 @@
- #
- 
- add_library(
--	target_lists STATIC target_builder_interface.h target_builder_legacy.c target_lists.c
-+	target_lists STATIC target_builder_interface.h target_builder_legacy.c target_builder_constellation.c target_lists.c
- 			    target_lists.h
- 	)
- target_link_libraries(
-diff --git a/src/xrt/targets/common/target_builder_interface.h b/src/xrt/targets/common/target_builder_interface.h
-index e36c1dd01..2d127ab2e 100644
---- a/src/xrt/targets/common/target_builder_interface.h
-+++ b/src/xrt/targets/common/target_builder_interface.h
-@@ -71,6 +71,10 @@ extern "C" {
- #define T_BUILDER_WMR
- #endif
- 
-+#if defined(XRT_BUILD_DRIVER_CONSTELLATION) || defined(XRT_DOXYGEN)
-+#define T_BUILDER_CONSTELLATION
-+#endif
-+
- 
- /*
-  *
