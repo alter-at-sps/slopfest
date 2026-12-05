@@ -1,0 +1,261 @@
+diff --git a/src/xrt/drivers/custom_tracker/custom_tracker.c b/src/xrt/drivers/custom_tracker/custom_tracker.c
+new file mode 100644
+index 000000000..02e269fcd
+--- /dev/null
++++ b/src/xrt/drivers/custom_tracker/custom_tracker.c
+@@ -0,0 +1,165 @@
++/*
++ * Copyright 2024, Collabora, Ltd.
++ * SPDX-License-Identifier: BSL-1.0
++ */
++/*!
++ * @file
++ * @brief  Driver implementation for custom Bluetooth LE tracker
++ * @author Your Name <your@email.com>
++ * @ingroup drv_custom_tracker
++ */
++
++#include <stdlib.h>
++#include <string.h>
++#include <stdio.h>
++#include <time.h>
++#include <assert.h>
++
++#include "math/m_api.h"
++#include "math/m_clock_tracking.h"
++#include "math/m_space.h"
++#include "math/m_vec3.h"
++
++#include "os/os_time.h"
++
++#include "util/u_debug.h"
++#include "util/u_device.h"
++#include "util/u_sink.h"
++#include "util/u_trace_marker.h"
++#include "util/u_var.h"
++
++#include "xrt/xrt_config_build.h"
++#include "xrt/xrt_config_drivers.h"
++#include "xrt/xrt_device.h"
++
++#include "custom_tracker.h"
++
++#include <bluetooth/bluetooth.h>
++#include <bluetooth/rfcomm.h>
++
++#define CUSTOM_TRACKER_LOG_LEVEL U_LOGGING_TRACE
++
++#define CUSTOM_TRACKER_ERROR(...) U_LOG_IFL_E(CUSTOM_TRACKER_LOG_LEVEL, __VA_ARGS__)
++#define CUSTOM_TRACKER_WARN(...) U_LOG_IFL_W(CUSTOM_TRACKER_LOG_LEVEL, __VA_ARGS__)
++#define CUSTOM_TRACKER_INFO(...) U_LOG_IFL_I(CUSTOM_TRACKER_LOG_LEVEL, __VA_ARGS__)
++
++struct custom_tracker_bt_device *
++custom_tracker_bt_create(struct custom_tracker *t, const char *bt_addr)
++{
++	struct custom_tracker_bt_device *btdev = U_TYPED_CALLOC(struct custom_tracker_bt_device);
++	btdev->tracker = t;
++
++	btdev->sock = socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM);
++	if (btdev->sock < 0) {
++		CUSTOM_TRACKER_ERROR("Failed to create socket: %s", strerror(errno));
++		free(btdev);
++		return NULL;
++	}
++
++	struct sockaddr_rc addr = {0};
++	addr.rc_family = AF_BLUETOOTH;
++	addr.rc_channel = (uint8_t)1;
++	str2ba(bt_addr, &addr.rc_bdaddr);
++
++	int ret = connect(btdev->sock, (struct sockaddr *)&addr, sizeof(addr));
++	if (ret < 0) {
++		CUSTOM_TRACKER_ERROR("Failed to connect to %s: %s", bt_addr, strerror(errno));
++		close(btdev->sock);
++		free(btdev);
++		return NULL;
++	}
++
++	return btdev;
++}
++
++struct custom_tracker *
++custom_tracker_create(struct xrt_tracking_origin *origin,
++                      struct xrt_frame_context *xfctx,
++                      const char *bt_addr)
++{
++	struct custom_tracker *t = U_DEVICE_ALLOCATE(struct custom_tracker, U_DEVICE_ALLOC_TRACKING_NONE, 1, 0);
++	if (t == NULL) {
++		return NULL;
++	}
++
++	t->base.tracking_origin = origin;
++	t->base.get_tracked_pose = custom_tracker_get_tracked_pose;
++
++	if (os_mutex_init(&t->mutex) != 0) {
++		CUSTOM_TRACKER_ERROR("Failed to init mutex!");
++		custom_tracker_destroy(t);
++		return NULL;
++	}
++
++	t->bt_dev = custom_tracker_bt_create(t, bt_addr);
++	if (t->bt_dev == NULL) {
++		custom_tracker_destroy(t);
++		return NULL;
++	}
++
++	m_imu_3dof_init(&t->fusion.i3dof, M_IMU_3DOF_USE_GRAVITY_DUR_20MS);
++
++	t->pose.orientation.w = 1.0f;
++
++	return t;
++}
++
++void
++custom_tracker_start(struct custom_tracker *t)
++{
++	os_mutex_lock(&t->mutex);
++	t->ready_for_data = true;
++	os_mutex_unlock(&t->mutex);
++}
++
++void
++custom_tracker_destroy(struct custom_tracker *t)
++{
++	if (t->bt_dev != NULL) {
++		close(t->bt_dev->sock);
++		free(t->bt_dev);
++	}
++	m_imu_3dof_close(&t->fusion.i3dof);
++	os_mutex_destroy(&t->mutex);
++	u_var_remove_root(t);
++}
++
++void
++custom_tracker_imu_update(struct custom_tracker *t,
++                          uint64_t device_timestamp_ns,
++                          const struct xrt_vec3 *accel,
++                          const struct xrt_vec3 *gyro)
++{
++	os_mutex_lock(&t->mutex);
++
++	if (!t->ready_for_data) {
++		os_mutex_unlock(&t->mutex);
++		return;
++	}
++
++	m_imu_3dof_update(&t->fusion.i3dof, t->fusion.last_imu_local_timestamp_ns, accel, gyro);
++
++	t->fusion.last_angular_velocity = *gyro;
++	t->fusion.last_imu_timestamp_ns = device_timestamp_ns;
++	t->fusion.last_imu_local_timestamp_ns = t->fusion.last_imu_local_timestamp_ns + 1000000; // Placeholder for actual delta
++
++	t->pose.orientation = t->fusion.i3dof.rot;
++
++	os_mutex_unlock(&t->mutex);
++}
++
++void
++custom_tracker_get_tracked_pose(struct custom_tracker *t,
++                                enum xrt_input_name name,
++                                int64_t at_timestamp_ns,
++                                struct xrt_space_relation *out_relation)
++{
++	struct xrt_relation_chain xrc = {0};
++
++	os_mutex_lock(&t->mutex);
++	math_quat_normalize(&t->pose.orientation);
++	m_relation_chain_push_pose(&xrc, &t->pose);
++	os_mutex_unlock(&t->mutex);
++
++	m_relation_chain_resolve(&xrc, out_relation);
++}
+diff --git a/src/xrt/drivers/custom_tracker/custom_tracker.h b/src/xrt/drivers/custom_tracker/custom_tracker.h
+new file mode 100644
+index 000000000..fbbe36b03
+--- /dev/null
++++ b/src/xrt/drivers/custom_tracker/custom_tracker.h
+@@ -0,0 +1,84 @@
++/*
++ * Copyright 2024, Collabora, Ltd.
++ * SPDX-License-Identifier: BSL-1.0
++ */
++/*!
++ * @file
++ * @brief  Driver for custom Bluetooth LE tracker
++ * @author Your Name <your@email.com>
++ * @ingroup drv_custom_tracker
++ */
++
++#pragma once
++
++#include "xrt/xrt_device.h"
++#include "xrt/xrt_defines.h"
++#include "math/m_imu_3dof.h"
++
++#include <stdint.h>
++
++#define CUSTOM_TRACKER_MAX_BUTTONS 8
++
++struct custom_tracker_bt_device;
++
++struct custom_tracker
++{
++	struct xrt_device base;
++
++	struct os_mutex mutex;
++
++	struct
++	{
++		struct m_imu_3dof i3dof;
++		struct xrt_vec3 last_angular_velocity;
++		uint64_t last_imu_timestamp_ns;
++		timepoint_ns last_imu_local_timestamp_ns;
++	} fusion;
++
++	struct
++	{
++		float grip;
++		float trigger;
++		bool button_a;
++		bool button_x;
++		uint64_t timestamp_ns;
++	} state;
++
++	struct xrt_pose pose;
++
++	struct custom_tracker_bt_device *bt_dev;
++};
++
++struct custom_tracker_bt_device
++{
++	struct xrt_device base;
++	int sock;
++	uint8_t *buffer;
++	size_t buffer_size;
++	struct custom_tracker *tracker;
++};
++
++struct custom_tracker *
++custom_tracker_create(struct xrt_tracking_origin *origin,
++                      struct xrt_frame_context *xfctx,
++                      const char *bt_addr);
++
++void
++custom_tracker_start(struct custom_tracker *t);
++
++void
++custom_tracker_destroy(struct custom_tracker *t);
++
++void
++custom_tracker_imu_update(struct custom_tracker *t,
++                          uint64_t device_timestamp_ns,
++                          const struct xrt_vec3 *accel,
++                          const struct xrt_vec3 *gyro);
++
++void
++custom_tracker_get_tracked_pose(struct custom_tracker *t,
++                                enum xrt_input_name name,
++                                int64_t at_timestamp_ns,
++                                struct xrt_space_relation *out_relation);
++
++#endif

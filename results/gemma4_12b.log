@@ -1,0 +1,35 @@
+Warning: No project session found with id 'sloppetition-gemma4_12b'; creating a new session with that id.
+Based on my review of the Monado repository, here is a proposed plan for implementing the driver for your custom trackers.
+
+### 1. Architecture Overview
+The driver will be implemented as a new device driver in the `src/xrt/drivers/` directory. It will inherit from the base `struct xrt_device` and follow the patterns established by the `rift_s` and `psmv` drivers.
+
+### 2. Proposed Components
+- **Core Driver (`custom_tracker`):**
+    - Handles the lifecycle of the device (creation, start, destroy).
+    - Manages the IMU fusion state using Monado's `m_imu_3dof` module.
+    - Maps your tracker's inputs (A/X buttons, grip, trigger) to the `xrt_input` system.
+- **Communication Layer:**
+    - A dedicated thread will handle the Bluetooth LE connection and packet parsing.
+    - It will use the existing `bluetooth` library (BlueZ) integrated into Monado.
+    - It will deserialize the LE packets into internal structures (IMU data, button states, etc.).
+- **Constellation Integration:**
+    - The driver will register with the `t_constellation_tracker` system.
+    - It will provide a `t_constellation_tracker_led_model` representing the "tracking ring".
+    - I will model the ring as a series of LEDs arranged in a circle to provide the constellation system with the necessary geometry.
+    - The driver will implement a callback to receive the high-precision pose updates from the constellation tracker.
+
+### 3. Data Flow
+1. **Bluetooth Thread:** Receives raw LE packets $\rightarrow$ Parses IMU/Button/Float data $\rightarrow$ Updates the driver's internal state.
+2. **IMU Fusion:** The driver's main loop feeds the parsed IMU data into `m_imu_3dof` to produce a high-frequency orientation.
+3. **Constellation Tracking:** The driver sends its IMU samples to the `t_constellation_tracker`'s `imu_sink`. The constellation system then uses the "tracking ring" model to refine the 6DoF pose.
+4. **Output:** The refined pose is provided via `get_tracked_pose`, while button/float values are made available via the standard input API.
+
+### 4. Next Steps (Implementation Plan)
+1. **Define the Driver Structure:** Create the skeleton for the `custom_tracker` driver.
+2. **Implement Bluetooth Communication:** Establish the connection logic and packet parsing.
+3. **Integrate IMU Fusion:** Hook up `m_imu_3dof` and handle timestamp synchronization.
+4. **Model the Tracking Ring:** Define the `led_model` parameters for the ring geometry.
+5. **Constellation Integration:** Connect the driver to the `t_constellation_tracker` and test the pose refinement.
+
+I am ready to begin with step 1 (skeleton creation) whenever you are.

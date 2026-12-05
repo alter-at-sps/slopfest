@@ -1,0 +1,194 @@
+diff --git a/doc/custom_ble_tracker_driver_plan.md b/doc/custom_ble_tracker_driver_plan.md
+new file mode 100644
+index 000000000..106d68aae
+--- /dev/null
++++ b/doc/custom_ble_tracker_driver_plan.md
+@@ -0,0 +1,188 @@
++# Custom BLE Constellation Tracker Driver — Implementation Plan
++
++**Monado OpenXR runtime.** Driver-only: discovery, device, BLE transport, IMU + input
++exposure. No OpenXR bindings, no tracking systems, no compositor changes.
++
++Model: a constellation tracker (like a model-T-style ring) that the *cameras* see,
++communicating sensor + button data over a **custom BLE GATT notification** stream
++(not HID). Plugs into Monado's existing prober/builder system.
++
++---
++
++## 1. Hardware → concept mapping
++
++| Hardware | Concept mapping | Rationale |
++|---|---|---|
++| IMU (3-axis accel + gyro) | `XRT_INPUT_GENERIC_TRACKER_POSE` (VEC2_POSE) | Generic tracker precedent (`twrap`, `realsense` ddev). Constellation tracking feeds the Ceres tracker. |
++| Grip float (0..1) | `XRT_INPUT_GENERIC_TRIGGER_VALUE` (VEC1_ZERO_TO_ONE) | Standard trigger input; VEC1 zero-to-one is exactly the grip range. |
++| Trigger float (0..1) | `XRT_INPUT_GENERIC_TRIGGER_VALUE` (VEC1_ZERO_TO_ONE) | Standard trigger input. |
++| Face button A | `XRT_INPUT_GENERIC_PRIMARY_CLICK` (BOOLEAN) | Standard face-button click input. |
++| Face button X | `XRT_INPUT_GENERIC_SECONDARY_CLICK` (BOOLEAN) | Standard face-button click input. |
++
++`inputs[]` in `xrt_device` will therefore be: `XRT_INPUT_GENERIC_TRACKER_POSE`,
++`XRT_INPUT_GENERIC_TRIGGER_VALUE` (grip), `XRT_INPUT_GENERIC_TRIGGER_VALUE` (trigger),
++`XRT_INPUT_GENERIC_PRIMARY_CLICK`, `XRT_INPUT_GENERIC_SECONDARY_CLICK`.
++
++**Tracking type:** `XRT_TRACKING_TYPE_CONSTELLATION` (not RGB). The tracker is
++seen by cameras; Ceres/constellation tracking consumes the pose. Out of scope per
++"driver only": the actual constellation tracking system (`XRT_MODULE_CONSTELLATION_TRACKING`,
++Ceres-dependent) and compositor.
++
++**Bus type:** `XRT_BUS_TYPE_BLUETOOTH`.
++
++---
++
++## 2. File layout
++
++```
++src/xrt/drivers/custom_tracker/
++  custom_tracker_interface.h   // struct custom_tracker_device + create() decl + macros
++  custom_tracker_device.c      // xrt_device impl (update_inputs, get_tracked_pose, destroy)
++  custom_tracker_ble.c         // BLE read transport (os_ble_device wrapper + read loop)
++  custom_tracker_protocol.h    // packet layout constants + parse helpers
++  custom_tracker_protocol.c    // parse one packet -> accel/gyro/buttons
++  custom_tracker_auto_prober.c // auto-prober: os_ble_notify_open + read loop -> device_create
++```
++
++Mirrors the Daydream driver (closest analog: BLE GATT IMU + input controller) plus a
++protocol layer (like solarxr) for the custom packet.
++
++---
++
++## 3. Discovery mechanism
++
++**Recommended: auto-prober** (modeled on Daydream's `daydream_prober.c`).
++
++```
++custom_tracker_auto_prober.c
++  find_device(xp)            // BlueZ: scan for the device's GATT service UUID
++  find_by_serial(...)        // (optional) match by advertised name/serial
++  find_by_interface(...)     // (optional)
++
++  custom_tracker_auto_prober_create(xp, ...)
++    os_ble_notify_open(device_uuid, value_uuid, &st->ble)   // subscribe to value notifications
++    os_thread_helper_start(&st->oth, custom_tracker_auto_prober_run_thread, st)
++    ...
++```
++
++- `os_ble_notify_open(service_uuid, char_uuid, &ble)` subscribes to the value's
++  notifications and returns an `os_ble_device`.
++- The thread reads packets via `os_ble_read`, parses them, and calls
++  `custom_tracker_device_create(st->ble)` to produce the `xrt_device`.
++
++**Rationale:** the packet stream is a *custom BLE GATT protocol*, not HID, so there
++is no VID/PID enumeration. Auto-prober is the correct match (Daydream uses the same
++pattern for its custom BLE notify stream).
++
++**Fallback:** a `found_fn` entry in `target_lists.c/.h` keyed on the device's
++Bluetooth VID/PID, if the device also exposes a stable VID/PID. Only if needed.
++
++---
++
++## 4. Device implementation (`custom_tracker_device.c`)
++
++```c
++struct custom_tracker_device {
++  struct xrt_device base;
++  struct os_ble_device *ble;
++  struct os_thread_helper oth;
++  struct os_mutex lock;
++  struct m_imu_pre_filter pre_filter;   // ticks -> m/s^2, deg/s
++  struct m_imu_3dof fusion;             // orientation fusion
++  ...gui vars...
++};
++```
++
++Wiring mirrors Daydream:
++- `U_DEVICE_ALLOC_TRACKING_NONE` (device has no tracking origin; it exposes its own
++  pose via `get_tracked_pose`).
++- `m_imu_pre_filter_init(pre, accel_ticks_to_float, gyro_ticks_to_float)` — per-device
++  tick rates.
++- `m_imu_3dof_init(&fusion, M_IMU_3DOF_USE_GRAVITY_DUR_300MS)` — gravity-corrected 3DoF.
++- A background thread (`custom_tracker_run_thread`) locks `lock`, reads a packet,
++  pre-filters accel/gyro, and calls `m_imu_3dof_update(&fusion, ts, accel, gyro)`;
++  then releases `lock`.
++- `get_tracked_pose` returns the fused orientation as a VEC2_POSE (yaw),
++  flags `ORIENTATION_VALID | ORIENTATION_TRACKED`.
++- `update_inputs` populates the 5 inputs from the last parsed packet.
++- `destroy`: stop thread, destroy mutex, close fusion, remove gui vars,
++  `os_ble_destroy`, free.
++- `supported.orientation_tracking = true; position_tracking = false;`.
++
++---
++
++## 5. BLE transport (`custom_tracker_ble.c`)
++
++- `os_ble_device` wraps `os_ble_notify_open` / `os_ble_read` / `os_ble_close`.
++- `os_ble_read` (BlueZ DBUS path) reads one packet worth of bytes; the thread retries
++  with backoff on `-1` (no data), hard-errors on `< 0`.
++- No writes needed (device is notify-only).
++
++---
++
++## 6. Packet protocol (`custom_tracker_protocol.h/.c`)
++
++Assumed structure (adjust to the real device — confirm handshake):
++
++```
+++-------------------+-------------------------------------------------+
++| Header (2 bytes)  | Protocol id + handshake (e.g. 0xAA 0x00)     |
++| CRC (2 bytes)     | Optional CRC check                    |
++| Timestamp (16b)   | Monotonic cycle timestamp (device ticks)  |
++| Accel (3x16b s)   | Signed accel ticks                       |
++| Gyro  (3x16b s)   | Signed gyro ticks                        |
++| Buttons (4 bits)  | A/X click flags                         |
++| Grip (8 bits)     | 0..255 -> 0..1                           |
++| Trigger (8 bits)  | 0..255 -> 0..1                            |
+++-------------------+-------------------------------------------------+
++```
++
++- If the device requires a **handshake** (a write to a specific characteristic to
++  start notifications), handle it in the prober thread before subscribing.
++- Parse function fills a `struct parsed_input { xrt_vec3_i32 accel, gyro; uint8_t buttons;
++  grip, trigger; }`.
++
++---
++
++## 7. Open decisions (need your input)
++
++1. **Float input exposure:** two separate `VEC1_ZERO_TO_ONE` `*_VALUE` inputs
++   (grip + trigger) vs. folding grip into the pose. **Recommended: two separate
++   trigger inputs** — matches the requested "two float inputs (grip, trigger)".
++2. **Discovery:** auto-prober by GATT service UUID (**recommended**) vs. found-entry
++   by VID/PID.
++3. **Handedness:** single device vs. two (left + right). **Recommended: single
++   device** (one tracker) unless the hardware has two.
++4. **IMU frame/bias:** expose raw `m_imu_pre_filter` (per-device tick rates, axis
++   transform) vs. hard-coded gains. **Recommended: configurable, default to 1/120
++   gyro, gravity/520 accel (Daydream default) until confirmed.**
++5. **Tracking type:** `XRT_TRACKING_TYPE_CONSTELLATION` — confirmed.
++6. **Handshake:** does the device require a write to start notifications?
++   (Affects prober; may be none.)
++
++---
++
++## 8. Build checklist
++
++1. `option_with_deps(XRT_BUILD_DRIVER_CUSTOM_TRACKER "..." DEPENDS XRT_HAVE_LINUX XRT_HAVE_DBUS)`.
++2. Add to `src/xrt/drivers/CMakeLists.txt`: `add_library(drv_custom_tracker ...)`,
++   link `xrt-interfaces aux_util aux_os aux_os_ble`, append to `ENABLED_DRIVERS`.
++3. Status line in `src/xrt/CMakeLists.txt` config dump.
++4. Entry in `cmake/MonadoSetOptions.cmake`.
++5. Register auto-prober `target_auto_list[]` + `#ifdef XRT_BUILD_DRIVER_CUSTOM_TRACKER`
++   include in `target_lists.h/.c`.
++6. `XRT_HAVE_DBUS` must be set (BlueZ). No `XRT_HAVE_BLUETOOTH` (that's the HID path).
++
++---
++
++## Reference files
++
++- `src/xrt/drivers/daydream/*.c/.h` — BLE GATT IMU + input controller (primary template).
++- `src/xrt/drivers/solarxr/*.c/.h` — custom GATT protocol + thread.
++- `src/xrt/drivers/twrap/*.c/.h` — generic tracker (`XRT_INPUT_GENERIC_TRACKER_POSE`).
++- `src/xrt/drivers/psmv/*.c/.h` — BT VID/PID + `XRT_INPUT_GENERIC_TRACKER_POSE`.
++- `src/xrt/auxiliary/os/os_ble.h` — BLE transport API.
++- `src/xrt/include/xrt/xrt_device.h` — device contract.
++- `src/xrt/state_trackers/prober/p_prober.c` — prober system creation.
++- `src/xrt/auxiliary/math/m_imu_pre.h`, `m_imu_3dof.h` — IMU fusion APIs.
++- `src/xrt/auxiliary/util/u_device.h` — alloc helpers.

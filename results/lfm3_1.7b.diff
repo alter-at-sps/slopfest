@@ -1,0 +1,230 @@
+diff --git a/src/xrt/targeting/common/HostBridge.cpp b/src/xrt/targeting/common/HostBridge.cpp
+new file mode 100644
+index 000000000..e78b5963f
+--- /dev/null
++++ b/src/xrt/targeting/common/HostBridge.cpp
+@@ -0,0 +1,24 @@
++// Copyright 2026, ...
++// SPDX-License-Identifier: BSL-1.0
++#include "HostBridge.h"
++#include <iostream>
++
++namespace monado::xrt::targeting::common {
++
++class HostBridge : public HostBridge::base_class {
++ public:
++  HostBridge(): base_class() {}
++
++  void connect() override { /* ... */ }
++  void disconnect() override { /* ... */ }
++  void sendPacket(const uint8_t* payload, size_t len) override { /* ... */ }
++  void receivePacket(UINT8* buffer, size_t len) override { /* ... */ }
++
++ private:
++  void handleIncomingPacket(UINT8* buf, size_t n) {
++    // TODO: Parse BLE frame, identify device_id, pose, button states, etc.
++    // Forward parsed data to TrackerBridge.
++  }
++};
++
++} // namespace
+diff --git a/src/xrt/targeting/common/HostBridge.h b/src/xrt/targeting/common/HostBridge.h
+new file mode 100644
+index 000000000..b1838345c
+--- /dev/null
++++ b/src/xrt/targeting/common/HostBridge.h
+@@ -0,0 +1,32 @@
++// Copyright 2026, ...
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file HostBridge.h
++ * @brief Host-side BLE bridge that forwards received packets to the tracker.
++ */
++
++#ifndef HOSTBRIDGE_H_
++#define HOSTBRIDGE_H_
++
++#include "xrt/xrt_config_build.h"
++#include "xrt/xrt_config_drivers.h"
++
++namespace monado::xrt::targeting::common {
++
++class HostBridge {
++ public:
++  HostBridge();
++  virtual ~HostBridge();
++
++  void connect() = 0;
++  void disconnect() = 0;
++  void sendPacket(const uint8_t* payload, size_t len) = 0;
++  void receivePacket(UINT8* buffer, size_t len) = 0;
++
++ private:
++  void handleIncomingPacket(UINT8* buf, size_t n) { /* TODO */ }
++};
++
++};
++
++#endif // HOSTBRIDGE_H_
+diff --git a/src/xrt/targeting/common/TrackerBridge.cpp b/src/xrt/targeting/common/TrackerBridge.cpp
+new file mode 100644
+index 000000000..7e8b501a9
+--- /dev/null
++++ b/src/xrt/targeting/common/TrackerBridge.cpp
+@@ -0,0 +1,23 @@
++// Copyright 2026, ...
++// SPDX-License-Identifier: BSL-1.0
++#include "TrackerBridge.h"
++#include <iostream>
++
++namespace monado::xrt::targeting::common {
++
++class TrackerBridge : public TrackerBridge::base_class {
++ public:
++  TrackerBridge(): base_class() {}
++
++  void connect() override { /* ... */ }
++  void disconnect() override { /* ... */ }
++  void sendPacket(const uint8_t* payload, size_t len) override { /* ... */ }
++  void receivePacket(UINT8* buffer, size_t len) override { /* ... */ }
++
++ private:
++  void handleIncomingPacket(UINT8* buf, size_t n) {
++    // TODO: Parse BLE frame, route to ConstellationTracker via ConstellationTracker::getTrackedPose(...)
++  }
++};
++
++} // namespace
+diff --git a/src/xrt/targeting/common/TrackerBridge.h b/src/xrt/targeting/common/TrackerBridge.h
+new file mode 100644
+index 000000000..5d139bf84
+--- /dev/null
++++ b/src/xrt/targeting/common/TrackerBridge.h
+@@ -0,0 +1,32 @@
++// Copyright 2026, ...
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file TrackerBridge.h
++ * @brief Bridge that receives BLE packets from the tracker and forwards to host.
++ */
++
++#ifndef TRACKERBRIDGE_H_
++#define TRACKERBRIDGE_H_
++
++#include "xrt/xrt_config_build.h"
++#include "xrt/xrt_config_drivers.h"
++
++namespace monado::xrt::targeting::common {
++
++class TrackerBridge {
++ public:
++  TrackerBridge();
++  virtual ~TrackerBridge();
++
++  void connect() = 0;
++  void disconnect() = 0;
++  void sendPacket(const uint8_t* payload, size_t len) = 0;
++  void receivePacket(UINT8* buffer, size_t len) = 0;
++
++ private:
++  void handleIncomingPacket(UINT8* buf, size_t n) { /* TODO */ }
++};
++
++};
++
++#endif // TRACKERBRIDGE_H_
+diff --git a/src/xrt/targeting/common/target_builder_constellation.c b/src/xrt/targeting/common/target_builder_constellation.c
+new file mode 100644
+index 000000000..bee55067a
+--- /dev/null
++++ b/src/xrt/targeting/common/target_builder_constellation.c
+@@ -0,0 +1,61 @@
++// Copyright 2026, ...
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file target_builder_constellation.c
++ * @brief Driver builder for the Constellation Tracker (TDB model).
++ * @author Monado team
++ */
++
++#ifndef TARGET_BUILDER_CONSTELLATION_C
++#define TARGET_BUILDER_CONSTELLATION_C 1
++
++#include "xrt/xrt_config_build.h"
++#include "xrt/xrt_config_drivers.h"
++
++#ifdef T_BUILDER_LEGACY
++struct xrt_builder *t_builder_legacy_create(void);
++#endif
++
++#ifdef T_BUILDER_CONSTELLATION
++struct xrt_builder *t_builder_constellation_create(void);
++#endif
++
++struct xrt_builder *t_builder_constellation_new(void) {
++  return new xrt_builder *t_builder_constellation_create();
++}
++
++void t_builder_constellation_setParams(t_constellation_tracker_params *params) {
++  // Store tracker parameters (e.g., search_model, led_model, optimization flags).
++}
++
++void t_builder_constellation_addDevice(t_constellation_tracker_device_params *params, t_constellation_tracker_device *device) {
++  // Register device with ConstellationTracker.
++}
++
++void t_builder_constellation_removeDevice(t_constellation_device_id_t device_id) {
++  // Remove device from ConstellationTracker.
++}
++
++#endif // TARGET_BUILDER_CONSTELLATION_C
++
++#include "xrt/xrt_config_drivers.h"
++#include <memory>
++#include <vector>
++
++struct xrt_builder *t_builder_constellation_create() {
++  xrt_builder *builder = new xrt_builder *t_builder_constellation_create();
++  // Initialize internal members (e.g., ConstellationTracker*, device list, mutexes).
++  return builder;
++}
++
++void t_builder_constellation_setParams(t_constellation_tracker_params *params) {
++  // ...
++}
++
++void t_builder_constellation_addDevice(t_constellation_tracker_device_params *params, t_constellation_tracker_device *device) {
++  // ...
++}
++
++void t_builder_constellation_removeDevice(t_constellation_device_id_t device_id) {
++  // ...
++}
+diff --git a/src/xrt/targets/common/CMakeLists.txt b/src/xrt/targets/common/CMakeLists.txt
+index 4269c9619..fcccabf7c 100644
+--- a/src/xrt/targets/common/CMakeLists.txt
++++ b/src/xrt/targets/common/CMakeLists.txt
+@@ -7,7 +7,7 @@
+ #
+ 
+ add_library(
+-	target_lists STATIC target_builder_interface.h target_builder_legacy.c target_lists.c
++	target_lists STATIC target_builder_interface.h target_builder_legacy.c target_builder_constellation.c target_lists.c
+ 			    target_lists.h
+ 	)
+ target_link_libraries(
+diff --git a/src/xrt/targets/common/target_builder_interface.h b/src/xrt/targets/common/target_builder_interface.h
+index e36c1dd01..2d127ab2e 100644
+--- a/src/xrt/targets/common/target_builder_interface.h
++++ b/src/xrt/targets/common/target_builder_interface.h
+@@ -71,6 +71,10 @@ extern "C" {
+ #define T_BUILDER_WMR
+ #endif
+ 
++#if defined(XRT_BUILD_DRIVER_CONSTELLATION) || defined(XRT_DOXYGEN)
++#define T_BUILDER_CONSTELLATION
++#endif
++
+ 
+ /*
+  *

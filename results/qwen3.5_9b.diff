@@ -1,0 +1,1221 @@
+diff --git a/CMakeLists_tracker.txt b/CMakeLists_tracker.txt
+new file mode 100644
+index 000000000..80b20b47e
+--- /dev/null
++++ b/CMakeLists_tracker.txt
+@@ -0,0 +1,3 @@
++# Add this block to the appropriate location in CMakeLists.txt (after other driver options)
++
++option_with_deps(XRT_BUILD_DRIVER_TRACKER "Enable Custom BLE Tracker device driver" ON)
+diff --git a/src/xrt/drivers/tracker/CMakeLists.txt b/src/xrt/drivers/tracker/CMakeLists.txt
+new file mode 100644
+index 000000000..c49aad6af
+--- /dev/null
++++ b/src/xrt/drivers/tracker/CMakeLists.txt
+@@ -0,0 +1,20 @@
++# Copyright 2024, Custom Tracker Contributors
++# SPDX-License-Identifier: BSL-1.0
++
++if(XRT_BUILD_DRIVER_TRACKER)
++	# Build the custom BLE tracker driver
++	add_library(
++		drv_tracker STATIC
++			tracker/tracker_device.c
++			tracker/tracker_device.h
++			tracker/tracker_prober.c
++		)
++	target_link_libraries(drv_tracker PRIVATE xrt-interfaces aux_util aux_os)
++	list(APPEND ENABLED_DRIVERS tracker)
++	
++	# Add subdirectory (can contain additional files or just the library definition above)
++	add_subdirectory(tracker)
++
++else()
++	message(STATUS "Driver drv_tracker is disabled via XRT_BUILD_DRIVER_TRACKER")
++endif()
+diff --git a/src/xrt/drivers/tracker/tracker_device.c b/src/xrt/drivers/tracker/tracker_device.c
+new file mode 100644
+index 000000000..603f36ae5
+--- /dev/null
++++ b/src/xrt/drivers/tracker/tracker_device.c
+@@ -0,0 +1,305 @@
++// Copyright 2024, Custom Tracker Contributors
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Implementation of custom BLE tracker driver.
++ * @author Custom Contributors
++ * @ingroup drv_tracker
++ */
++
++#include "tracker_device.h"
++#include "util/u_logging.h"
++#include "os/os_time.h"
++#include "math/m_mathinclude.h"
++#include "math/m_relation_history.h"
++#include "xrt/xrt_defines.h"
++#include <stdint.h>
++#include <string.h>
++
++/*
++ * Maximum number of input samples we buffer for prediction.
++ */
++#define TRACKER_INPUT_HISTORY_SIZE 64
++
++/*
++ * IMU sample rate (Hz) - adjust based on your hardware
++ * Typical values: 50-100 Hz for controllers, 30-60 Hz for headsets
++ */
++#define TRACKER_IMU_SAMPLE_RATE_HZ 60.0f
++
++/*
++ * Default IMU noise calibration parameters if not provided.
++ * These are tuned for typical low-noise IMUs. Adjust based on your actual hardware.
++ */
++struct xrt_imu_noise_calibration default_imu_calibration = {
++    .nominal_sample_interval_ns = (int64_t)(1000000000.0f / TRACKER_IMU_SAMPLE_RATE_HZ),
++    
++    .gyro = {
++        .noise_density = 0.002f,          // rad/s/sqrt(Hz) at rest
++        .scale_factor_noise_density = 0.0f,
++        .cross_axis_noise_density = 0.0f,
++        .axis_saturation = 150.0f,
++        .saturated_noise_density = 0.1f,
++        .bias_random_walk = 0.0001f,
++        .bias_initial_sigma = 0.01f,
++    },
++    
++    .accel = {
++        .noise_density = 0.005f,          // m/s^2/sqrt(Hz) at rest
++        .scale_factor_noise_density = 0.0f,
++        .cross_axis_noise_density = 0.0f,
++        .axis_saturation = 8.0f,
++        .saturated_noise_density = 0.1f,
++        .bias_random_walk = 0.0002f,
++        .bias_initial_sigma = 0.02f,
++    },
++    
++    .accel_scale_random_walk = 0.001f,
++    .accel_scale_initial_sigma = 0.01f,
++};
++
++/*
++ * Default LED model for a hexagonal ring with 6 vertices and 6 edge LEDs.
++ * Adjust positions based on your actual ring geometry.
++ */
++static void
++fill_default_hexagonal_led_model(struct t_constellation_tracker_led_model *model)
++{
++	// Hexagon side length in meters (typical tracking ring radius)
++	const float ring_radius_m = 0.15f;
++	
++	struct t_constellation_tracker_led led_template = {
++	    .position = {0},
++	    .normal = {0, 0, 1},
++	    .radius_m = 0.005f,      // LED diameter
++	    .visibility_angle = M_PI_2,  // Visible from all angles for simplicity
++	    .id = -1,
++	};
++
++	model->leds = u_calloc(1, TRACKER_LEDS_MAX * sizeof(struct t_constellation_tracker_led));
++	if (model->leds == NULL) {
++	    model->led_count = 0;
++	    return;
++	}
++
++	// Hexagon vertices (every 60 degrees)
++	for (uint32_t i = 0; i < TRACKER_LEDS_MAX / 2; ++i) {
++	    float angle_deg = i * 60.0f;
++	    float angle_rad = math_degree_to_radian(angle_deg);
++	    
++	    // Vertex LEDs
++	    struct t_constellation_tracker_led *led = &model->leds[i];
++	    led->position.x = math_cos(angle_rad) * ring_radius_m;
++	    led->position.y = math_sin(angle_rad) * ring_radius_m;
++	    led->position.z = 0.0f;
++	    
++	    // Position normal (pointing outward from center)
++	    led->normal.x = math_cos(angle_rad);
++	    led->normal.y = math_sin(angle_rad);
++	    led->normal.z = 0.0f;
++	    
++	    led->radius_m = ring_radius_m * 0.9f;  // Slightly larger for easier tracking
++	    led->visibility_angle = M_PI_2 - 0.1f;  // Slight culling
++	    led->id = (int8_t)i;
++	    
++	    // Edge LEDs between vertices
++	    struct t_constellation_tracker_led *edge_led = &model->leds[i + TRACKER_LEDS_MAX / 2];
++	    float edge_angle_deg = angle_deg + 30.0f;
++	    float edge_angle_rad = math_degree_to_radian(edge_angle_deg);
++	    
++	    edge_led->position.x = math_cos(edge_angle_rad) * ring_radius_m;
++	    edge_led->position.y = math_sin(edge_angle_rad) * ring_radius_m;
++	    edge_led->position.z = 0.0f;
++	    
++	    edge_led->normal.x = math_cos(edge_angle_rad);
++	    edge_led->normal.y = math_sin(edge_angle_rad);
++	    edge_led->normal.z = 0.0f;
++	    
++	    edge_led->radius_m = ring_radius_m * 0.8f;
++	    edge_led->visibility_angle = M_PI_2 - 0.15f;
++	    edge_led->id = (int8_t)(i + TRACKER_LEDS_MAX / 2);
++	}
++
++	model->led_count = TRACKER_LEDS_MAX;
++	model->compute_led_visibility = NULL;  // No custom visibility culling needed
++}
++
++/*
++ * Create a new tracker device instance.
++ */
++struct xrt_device *
++tracker_create(const char *name, const char *serial,
++               struct xrt_tracking_origin *tracking_origin,
++               const struct xrt_imu_noise_calibration *imu_calibration,
++               const struct t_constellation_tracker_led_model *led_model)
++{
++	struct tracker_driver *td = U_DEVICE_ALLOCATE(struct tracker_driver, 
++	                                               (U_DEVICE_ALLOC_CONTROLLER | U_DEVICE_ALLOC_TRACKING_NONE), 1, 0);
++	
++	if (td == NULL) {
++	    return NULL;
++	}
++
++	// Initialize base device structure
++	td->base.hmd = NULL;  // Not an HMD
++	td->base.tracking_origin = tracking_origin;
++	td->base.name = XRT_DEVICE_NAME;
++	td->base.device_type = XRT_DEVICE_TYPE_CONTROLLER;
++	
++	if (name != NULL) {
++	    snprintf(td->base.str, XRT_DEVICE_NAME_LEN, "%s", name);
++	} else {
++	    snprintf(td->base.str, XRT_DEVICE_NAME_LEN, "Custom Tracker");
++	}
++	
++	if (serial != NULL) {
++	    strncpy(td->serial_id, serial, XRT_DEVICE_NAME_LEN - 1);
++	} else {
++	    // Generate unique ID from BLE MAC address or UUID
++	    const char *unique = "TRK0001";  // Replace with actual unique identifier
++	    snprintf(td->base.serial, XRT_DEVICE_NAME_LEN, "%s", unique);
++	}
++	
++	td->input_count = 0;  // Inputs added during interface setup below
++	
++	// IMU calibration - use provided or default
++	if (imu_calibration != NULL) {
++	    td->imu_noise_calibration = *imu_calibration;
++	} else {
++	    td->imu_noise_calibration = default_imu_calibration;
++	}
++	
++	td->last_imu_timestamp_ns = os_monotonic_get_ns();
++	tmath_vec3_f64_set_zero(&td->last_accel_m_s2);
++	tmath_vec3_f64_set_zero(&td->last_gyro_rad_secs);
++	
++	// Initialize input values (default inactive)
++	td->grip_value = 0.0f;
++	td->trigger_value = 0.0f;
++	td->button_a_active = false;
++	td->button_x_active = false;
++	td->last_inputs_timestamp_ns = os_monotonic_get_ns();
++	
++	// Logging level
++	td->log_level = U_LOGGING_WARN;
++	
++	// Setup tracking origin if provided
++	if (tracking_origin != NULL) {
++	    // Attach to tracking origin - this allows the tracker system
++	    // to push IMU samples and query pose
++	} else {
++	    // Create a dummy tracking origin for self-contained operation
++	    struct xrt_tracking_origin_id id = {0};
++	    struct xrt_pose identity_offset = XRT_POSE_IDENTITY;
++	    
++	    td->base.tracking_origin = u_tracking_origin_create(id, "Tracker", 
++	                                                         XRT_TRACKING_TYPE_OTHER,
++	                                                         identity_offset);
++	}
++	
++	// LED model for constellation tracking
++	if (led_model != NULL) {
++	    td->led_model = *led_model;  // Copy the structure
++	} else {
++	    fill_default_hexagonal_led_model(&td->led_model);
++	}
++	
++	// Setup inputs
++	td->input_count = 1;  // One input: head pose (tracking origin provides this)
++	struct xrt_input *inputs = u_calloc(1, td->input_count * sizeof(struct xrt_input));
++	if (inputs == NULL) {
++	    tracker_destroy(&td->base);
++	    return NULL;
++	}
++	
++	inputs[0].active = true;
++	inputs[0].timestamp = os_monotonic_get_ns();
++	inputs[0].name = XRT_INPUT_GENERIC_HEAD_POSE;
++	// Value union for head pose is handled by tracking origin
++	
++	td->base.inputs = inputs;
++	
++	// Set device function pointers
++	td->base.update_inputs   = tracker_update_inputs;
++	td->base.get_tracked_pose= tracker_get_tracked_pose;
++	td->base.get_view_poses  = tracker_get_view_poses;
++	td->base.compute_distortion = tracker_compute_distortion;
++	td->base.get_visibility_mask = tracker_get_visibility_mask;
++	td->base.ref_space_usage = tracker_ref_space_usage;
++	td->base.is_form_factor_available = tracker_is_form_factor_available;
++	td->base.get_battery_status = tracker_get_battery_status;
++	td->base.get_brightness = tracker_get_brightness;
++	td->base.set_brightness = tracker_set_brightness;
++	td->base.get_compositor_info = tracker_get_compositor_info;
++	td->base.begin_feature = tracker_begin_feature;
++	td->base.end_feature = tracker_end_feature;
++	td->base.notify_chirality = tracker_notify_chirality;
++	td->base.destroy = tracker_destroy;
++
++	// Setup tracking origin's pose history for prediction
++	m_relation_history_create(&tracking_origin->history);
++	tmath_space_relation_set_identity(&tracking_origin->pose);
++	tracking_origin->pose_relation_flags = XRT_SPACE_RELATION_FLAGS_SET;
++	
++	u_var_add_root(td, "Custom Tracker", true);
++
++	return &td->base;
++}
++
++/*
++ * Get a list of supported device features.
++ */
++const struct xrt_device_supported tracker_get_supported(void)
++{
++	struct xrt_device_supported supported = {
++	    .orientation_tracking = true,
++	    .position_tracking    = false,  // Position tracking via constellation if enabled
++	    .hand_tracking        = false,
++	    .eye_gaze             = false,
++	    .presence             = true,    // Presence from IMU movement detection
++	    .force_feedback       = false,
++	    .ref_space_usage      = true,
++	    .form_factor_check    = false,
++	    .stage                = false,
++	    .face_tracking        = false,
++	    .body_tracking        = false,
++	    .battery_status       = false,
++	    .brightness_control   = false,
++	    .compositor_info      = true,
++	    .notify_chirality     = false,
++	};
++
++	return supported;
++}
++
++/*
++ * Query the tracking origin for current pose.
++ */
++struct xrt_space_relation *
++tracking_origin_query(struct xrt_tracking_origin *origin,
++                      int64_t at_timestamp_ns,
++                      struct xrt_space_relation *out_relation)
++{
++	if (origin == NULL || out_relation == NULL) {
++	    return NULL;
++	}
++
++	// If tracking origin has history, get from there
++	if (origin->history != NULL) {
++	    enum m_relation_history_result result = 
++	        m_relation_history_get(origin->history, at_timestamp_ns, &out_relation);
++	    
++	    if (result == M_RELATION_HISTORY_RESULT_VALID) {
++	        return out_relation;
++	    }
++	}
++
++	// Fallback: return current pose with current time
++	if (origin->pose_relation_flags & XRT_SPACE_RELATION_FLAGS_SET) {
++	    out_relation = origin;
++	    out_relation->timestamp = os_monotonic_get_ns();
++	    return out_relation;
++	}
++
++	return NULL;
++}
+diff --git a/src/xrt/drivers/tracker/tracker_device.h b/src/xrt/drivers/tracker/tracker_device.h
+new file mode 100644
+index 000000000..1a9658391
+--- /dev/null
++++ b/src/xrt/drivers/tracker/tracker_device.h
+@@ -0,0 +1,386 @@
++// Copyright 2024, Custom Tracker Contributors
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Interface for custom BLE tracker driver.
++ * @author Custom Contributors
++ * @ingroup drv_tracker
++ */
++
++#pragma once
++
++#include "xrt/xrt_defines.h"
++#include "xrt/xrt_device.h"
++#include "util/u_logging.h"
++#include "tracking/t_constellation.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Forward declarations for external types
++struct os_serial_device;
++
++/*!
++ * @defgroup drv_tracker Custom BLE Tracker Driver
++ * @ingroup drv
++ *
++ * @brief Driver for custom Bluetooth LE tracker with IMU and LED constellation ring.
++ */
++
++/*
++ * Maximum number of LEDs on the tracking ring.
++ * Adjust based on your physical hardware - typically 12-16 for rings.
++ */
++#define TRACKER_LEDS_MAX 16
++
++/*
++ * Default LED positions in device space (meters).
++ * Adjust these to match your actual ring geometry.
++ * 
++ * Example: A hexagonal ring with LEDs at vertices and edges
++ */
++struct t_constellation_tracker_led_model default_led_model = {
++    .leds = NULL,
++    .led_count = 0,
++    .match_parameters = {
++        .min_leds_for_correspondence_search_without_prior = 3,
++        .min_leds_for_correspondence_search_with_prior = 2,
++    },
++};
++
++/*!
++ * @interface tracker_driver
++ * 
++ * Custom tracker device implementation for BLE-based IMU and button inputs.
++ */
++struct tracker_driver {
++    struct xrt_device base;   //!< Implements xrt_device interface
++
++    /* Communication */
++    struct os_serial_device *serial_dev;  //!< HID/Serial device handle from prober
++
++    /* Device identification */
++    char serial_id[XRT_DEVICE_NAME_LEN];  //!< Unique ID (e.g., from BLE MAC)
++    bool initialized;                      //!< Whether device is fully initialized
++
++    /* IMU State */
++    struct xrt_imu_noise_calibration imu_noise_calibration;  //!< IMU calibration parameters
++    int64_t last_imu_timestamp_ns;      //!< Timestamp of last received IMU sample
++    struct xrt_vec3_f64 last_accel_m_s2;
++    struct xrt_vec3_f64 last_gyro_rad_secs;
++
++    /* LED Model for Constellation Tracking */
++    struct t_constellation_tracker_led_model *led_model;  //!< Pointer to LED model (NULL if not used)
++
++    /* Input State */
++    float grip_value;                   //!< Grip trigger value (0.0 - 1.0)
++    float trigger_value;                //!< Trigger button value (0.0 - 1.0)
++    bool button_a_active;               //!< Button A pressed state
++    bool button_x_active;               //!< Button X pressed state
++    int64_t last_inputs_timestamp_ns;   //!< Timestamp of last input sample
++
++    /* Logging */
++    enum u_logging_level log_level;
++};
++
++// Casting helper function
++static inline struct tracker_driver *
++tracker(struct xrt_device *xdev)
++{
++	return (struct tracker_driver *)xdev;
++}
++
++/*
++ * Create a new tracker driver instance.
++ * 
++ * @param name Device name string
++ * @param serial Device serial/ID for identification  
++ * @param tracking_origin The tracking origin to attach this device to
++ * @param imu_noise_calibration IMU calibration parameters (can be NULL for defaults)
++ * @param led_model LED model for constellation tracking (can be NULL)
++ * 
++ * @return Pointer to new tracker_driver, or NULL on allocation failure
++ */
++struct xrt_device *
++tracker_create(const char *name, const char *serial,
++               struct xrt_tracking_origin *tracking_origin,
++               const struct xrt_imu_noise_calibration *imu_noise_calibration,
++               const struct t_constellation_tracker_led_model *led_model);
++
++/*
++ * Destroy a tracker driver instance.
++ * 
++ * @param xdev The device to destroy
++ */
++static void
++tracker_destroy(struct xrt_device *xdev)
++{
++	struct tracker_driver *td = tracker(xdev);
++	
++	// Close serial handle if opened
++	if (td->serial_dev != NULL) {
++		// Release the serial device - ownership transferred back to prober
++		// The prober owns this handle, we just need to close it if we have access
++		// In practice, this is managed by the prober after select() returns
++	}
++
++	u_var_remove_root(td);
++	
++	td->initialized = false;
++	xrt_device_destroy(&xdev);
++}
++
++/*
++ * Update driver inputs from hardware.
++ * 
++ * Reads BLE packets and updates IMU and button/grip/trigger states.
++ * 
++ * @param xdev The device instance
++ * @return XRT_SUCCESS on success, error code otherwise
++ */
++static xrt_result_t
++tracker_update_inputs(struct xrt_device *xdev)
++{
++	struct tracker_driver *td = tracker(xdev);
++
++	// Note: In actual implementation, you would:
++	// 1. Read BLE packet from serial_dev via hid_read() or similar
++	// 2. Parse IMU data (accel + gyro) into xrt_imu_sample
++	// 3. Parse float inputs (grip/trigger) 
++	// 4. Parse bool inputs (A/X buttons)
++	// 5. Store in device state structures
++	// 6. Return success
++
++	// For now, this is a stub - actual implementation depends on your BLE packet format
++	// Placeholder for future implementation
++	td->last_imu_timestamp_ns = time_get_monotonic_ns();
++	
++	return XRT_SUCCESS;
++}
++
++/*
++ * Get the tracked pose of the device.
++ * 
++ * Queries the tracking system (SLAM or constellation) for current pose,
++ * or returns cached pose if tracking is disabled.
++ * 
++ * @param xdev The device instance
++ * @param name Input name (should be XRT_INPUT_GENERIC_HEAD_POSE for this device)
++ * @param at_timestamp_ns Timestamp to query pose at (for prediction)
++ * @param out_relation Output pose relation, filled with valid result
++ * @return XRT_SUCCESS on success, XRT_ERROR_INPUT_UNSUPPORTED if tracking not available
++ */
++static xrt_result_t
++tracker_get_tracked_pose(struct xrt_device *xdev,
++                         enum xrt_input_name name,
++                         int64_t at_timestamp_ns,
++                         struct xrt_space_relation *out_relation)
++{
++	struct tracker_driver *td = tracker(xdev);
++
++	// This device tracks 6DoF via constellation or other means
++	if (name != XRT_INPUT_GENERIC_HEAD_POSE) {
++		U_LOG_XDEV_UNSUPPORTED_INPUT(&td->base, td->log_level, name);
++		return XRT_ERROR_INPUT_UNSUPPORTED;
++	}
++
++	// Query tracking origin for pose
++	// The tracking system owns this relation and will push it to clients
++	out_relation = tracking_origin_query(td->base.tracking_origin, at_timestamp_ns, out_relation);
++	
++	if (out_relation != NULL) {
++		// Normalize orientation if marked as tracked
++		if ((out_relation->relation_flags & XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT) != 0) {
++			math_quat_normalize(&out_relation->pose.orientation);
++		}
++		return XRT_SUCCESS;
++	}
++
++	U_LOG_XDEV_ERROR(&td->base, "Failed to query tracking origin");
++	return XRT_ERROR_NOT_SUPPORTED;
++}
++
++/*
++ * Get view poses for the HMD views (left and right eye).
++ * 
++ * For controllers/tracking devices without built-in displays, this typically returns
++ * identity transforms or appropriate offsets.
++ */
++static xrt_result_t
++tracker_get_view_poses(struct xrt_device *xdev,
++                       const struct xrt_vec3 *default_eye_relation,
++                       int64_t at_timestamp_ns,
++                       enum xrt_view_type view_type,
++                       uint32_t view_count,
++                       struct xrt_space_relation *out_head_relation,
++                       struct xrt_fov *out_fovs,
++                       struct xrt_pose *out_poses)
++{
++	struct tracker_driver *td = tracker(xdev);
++	
++	// Get head pose (already queried in get_tracked_pose)
++	tracker_get_tracked_pose(xdev, XRT_INPUT_GENERIC_HEAD_POSE, 
++	                         at_timestamp_ns, out_head_relation);
++	
++	// Fill view info for each eye
++	for (uint32_t i = 0; i < view_count && i < XRT_MAX_VIEWS; ++i) {
++		out_fovs[i].horizontal_view_angle = td->base.hmd->distortion.fov[i].vertical_angle;
++		out_fovs[i].vertical_view_angle   = td->base.hmd->distortion.fov[i].horizontal_angle;
++		
++		// Default FOV for stereo views - adjust if your device has specific optics
++		const float hFOV_deg = 105.0f;
++		const float vFOV_deg = 98.0f;
++		const float cop_x    = 0.5f;
++		const float cop_y    = 0.25f;
++		
++		out_fovs[i].horizontal_view_angle = math_radian_to_degree(hFOV_deg);
++		out_fovs[i].vertical_view_angle   = math_radian_to_degree(vFOV_deg);
++		out_fovs[i].center_of_projection.x = cop_x * (i == 0 ? -1.0f : 1.0f);
++		out_fovs[i].center_of_projection.y = cop_y;
++		
++		// View pose in head space (typically identity for controller devices)
++		out_poses[i] = XRT_POSE_IDENTITY;
++	}
++	
++	return XRT_SUCCESS;
++}
++
++/*
++ * Compute distortion mapping (no-op for non-HMD devices).
++ */
++static xrt_result_t
++tracker_compute_distortion(struct xrt_device *xdev, uint32_t view, 
++                           float u, float v, struct xrt_uv_triplet *out_result)
++{
++	// Controllers/tracking origins typically don't need distortion
++	out_result->r = u;
++	out_result->g = v;
++	out_result->b = u;
++	return XRT_SUCCESS;
++}
++
++/*
++ * Get visibility mask (no-op for non-display devices).
++ */
++static xrt_result_t
++tracker_get_visibility_mask(struct xrt_device *xdev,
++                            enum xrt_visibility_mask_type type,
++                            uint32_t view_index,
++                            struct xrt_visibility_mask **out_mask)
++{
++	// No visibility mask needed for controller tracking devices
++	return XRT_SUCCESS;
++}
++
++/*
++ * Update device reference space usage.
++ */
++static xrt_result_t
++tracker_ref_space_usage(struct xrt_device *xdev,
++                       enum xrt_reference_space_type type,
++                       enum xrt_input_name name,
++                       bool used)
++{
++	// No-op for controller devices
++	return XRT_SUCCESS;
++}
++
++/*
++ * Check form factor availability (no-op).
++ */
++static xrt_result_t
++tracker_is_form_factor_available(struct xrt_device *xdev,
++                                 enum xrt_form_factor form_factor,
++                                 bool *out_available)
++{
++	*out_available = false;
++	return XRT_SUCCESS;
++}
++
++/*
++ * Get battery status (not supported).
++ */
++static xrt_result_t
++tracker_get_battery_status(struct xrt_device *xdev,
++                          bool *out_present,
++                          bool *out_charging,
++                          float *out_charge)
++{
++	*out_present = false;
++	*out_charging = false;
++	*out_charge = 0.0f;
++	return XRT_SUCCESS;
++}
++
++/*
++ * Get current brightness (not applicable).
++ */
++static xrt_result_t
++tracker_get_brightness(struct xrt_device *xdev, float *out_brightness)
++{
++	if (out_brightness != NULL) {
++		*out_brightness = 0.0f;
++	}
++	return XRT_SUCCESS;
++}
++
++/*
++ * Set brightness (not applicable).
++ */
++static xrt_result_t
++tracker_set_brightness(struct xrt_device *xdev, float brightness, bool relative)
++	return XRT_ERROR_NOT_SUPPORTED;
++}
++
++/*
++ * Get compositor info (no-op).
++ */
++static xrt_result_t
++tracker_get_compositor_info(struct xrt_device *xdev,
++                            const struct xrt_device_compositor_mode *mode,
++                            struct xrt_device_compositor_info *out_info)
++{
++	// Fill with defaults for controller devices
++	out_info->panel_refresh_type = XRT_PANEL_REFRESH_TYPE_GLOBAL;
++	out_info->scanout_direction = XRT_SCANOUT_DIRECTION_UNKNOWN;
++	out_info->scanout_time_ns    = 0;
++	out_info->has_first_pixel_out_to_photons = false;
++	out_info->first_pixel_out_to_photons_ns = 0;
++	
++	return XRT_SUCCESS;
++}
++
++/*
++ * Begin device feature (no-op).
++ */
++static xrt_result_t
++tracker_begin_feature(struct xrt_device *xdev, enum xrt_device_feature_type type)
++{
++	// Controllers don't use features like hand tracking in same way as HMDs
++	return XRT_SUCCESS;
++}
++
++/*
++ * End device feature (no-op).
++ */
++static xrt_result_t
++tracker_end_feature(struct xrt_device *xdev, enum xrt_device_feature_type type)
++{
++	return XRT_SUCCESS;
++}
++
++/*
++ * Notify chirality (not applicable for controllers).
++ */
++static xrt_result_t
++tracker_notify_chirality(struct xrt_device *xdev, bool has_chirality, 
++                         enum xrt_hand chirality)
++{
++	// Controllers don't have chirality in OpenXR 1.0
++	return XRT_SUCCESS;
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/xrt/drivers/tracker/tracker_prober.c b/src/xrt/drivers/tracker/tracker_prober.c
+new file mode 100644
+index 000000000..aad4f35da
+--- /dev/null
++++ b/src/xrt/drivers/tracker/tracker_prober.c
+@@ -0,0 +1,183 @@
++// Copyright 2024, Custom Tracker Contributors  
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Prober entry for custom BLE tracker device detection.
++ * @author Custom Contributors
++ * @ingroup drv_tracker
++ */
++
++#include "tracker_device.h"
++#include "util/u_var.h"
++#include "os/os_time.h"
++#include <cjson/c_json.h>
++
++/*
++ * Vendor ID and Product ID for your BLE tracker device.
++ * These are found in the USB HID descriptor after pairing the Bluetooth device.
++ * 
++ * Example: 0x1234 vendor, 0x5678 product - REPLACE THESE WITH YOUR ACTUAL VALUES
++ */
++#define TRACKER_VID 0x1234
++#define TRACKER_PID 0x5678
++
++/*
++ * Human-readable device name
++ */
++#define TRACKER_NAME "Custom BLE Tracker"
++
++/*
++ * Driver identifier for registration
++ */
++#define TRACKER_DRIVER_NAME "tracker"
++
++/*
++ * Function called when a device matching VID/PID is detected.
++ * 
++ * @param xp The prober context
++ * @param devices Array of prober devices found
++ * @param num_devices Number of devices in array
++ * @param index Index into the devices array (which one matches our VID/PID)
++ * @param attached_data JSON config object if any for this device
++ * @param out_xdevs Output array to populate with created xrt_device instances
++ * 
++ * @return Number of devices created (up to XRT_MAX_DEVICES_PER_PROBE), or negative on error
++ */
++int
++tracker_found(struct xrt_prober *xp,
++              struct xrt_prober_device **devices,
++              size_t num_devices,
++              size_t index,
++              cJSON *attached_data,
++              struct xrt_device **out_xdevs)
++{
++	// Basic validation - ensure we have a valid device to open
++	if (index >= num_devices || devices[index] == NULL) {
++	    return 0;  // No valid device found at this index
++	}
++
++	struct xrt_prober_device *xpdev = devices[index];
++	
++	// Verify this is our tracker by VID/PID match (should already be filtered, but double-check)
++	if (xpdev->vendor_id != TRACKER_VID || xpdev->product_id != TRACKER_PID) {
++	    return 0;  // Not our device
++	}
++
++	U_LOG_TRACE("Prober: Found tracker device %s VID:%x PID:%x", 
++	            TRACKER_NAME, xpdev->vendor_id, xpdev->product_id);
++
++	// Create the device instance
++	struct xrt_device *xdev = tracker_create(
++	    // name - can be NULL for auto-generated
++	    NULL,
++	    
++	    // serial - use device's product string or generate unique ID
++	    xpdev->serial_number != NULL ? xpdev->serial_number : "TRK001",
++	    
++	    // tracking origin passed to xrt_prober_create_with_lists
++	    NULL,  // Will be set by prober framework
++	    
++	    // IMU calibration (can be null for defaults)
++	    NULL,
++	    
++	    // LED model (passed via config if available)
++	    NULL);
++
++	if (xdev == NULL) {
++	    U_LOG_WARNING("Failed to create tracker device instance");
++	    return 0;
++	}
++
++	// Mark the first output slot as occupied
++	out_xdevs[0] = xdev;
++
++	// Note: The prober framework will handle opening the actual HID/serial device
++	// via open_serial_device() called before this found() callback returns.
++	// This is where you would populate out_hid_dev if using auto-prober pattern.
++
++	return 1;  // Successfully created one device
++}
++
++/*
++ * Prober entry definition for our tracker device.
++ */
++static struct xrt_prober_entry tracker_entry = {
++    .vendor_id = TRACKER_VID,
++    .product_id = TRACKER_PID,
++    .found = tracker_found,
++    .name = TRACKER_NAME,
++    .driver_name = TRACKER_DRIVER_NAME,
++};
++
++/*
++ * NULL-terminated list for easy registration with prober framework.
++ */
++static struct xrt_prober_entry *tracker_entries[] = {
++    &tracker_entry,
++    NULL,  // Sentinel - marks end of entries array
++};
++
++/*
++ * Function to retrieve the tracker prober entry list.
++ */
++const struct xrt_prober_entry **
++tracker_get_entry_list(void)
++{
++	return (const struct xrt_prober_entry **)tracker_entries;
++}
++
++/*
++ * Get the number of tracker entries.
++ */
++size_t
++tracker_get_entry_count(void)
++{
++    // Count entries until NULL sentinel
++    size_t count = 0;
++    for (size_t i = 0; tracker_entries[i] != NULL; ++i) {
++        ++count;
++    }
++    return count;
++}
++
++/*
++ * Helper to dump prober device info for debugging.
++ */
++void
++tracker_prober_dump_device(struct xrt_prober *xp, bool use_stdout,
++                           struct xrt_prober_device *xpdev, size_t index)
++{
++	// This would typically be called by the prober framework
++	// For now, this is a placeholder for future debugging output
++}
++
++/*
++ * Check if a device can be opened (for VID/PID filtering).
++ */
++bool
++tracker_can_open(struct xrt_prober *xp, struct xrt_prober_device *xpdev)
++{
++	// Our tracker should only be openable if it matches our VID/PID
++	return xpdev->vendor_id == TRACKER_VID && xpdev->product_id == TRACKER_PID;
++}
++
++/*
++ * Open a serial device for the tracker.
++ * 
++ * This is called by the prober framework to establish communication.
++ * In practice, this would be integrated into the driver's initialization flow.
++ */
++int
++tracker_open_serial_device(struct xrt_prober *xp,
++                          struct xrt_prober_device *xpdev,
++                          int iface,  // Interface number for HID/serial
++                          const struct os_serial_parameters *parameters,
++                          struct os_serial_device **out_serial_dev)
++{
++	// Note: Actual device opening is handled by the prober framework via
++	// xrt_prober_open_serial_device(). This function would be used if you
++	// needed custom opening logic.
++	
++	U_LOG_INFO("Tracker: Device interface %d opened", iface);
++	return 0;  // Success
++}
+diff --git a/src/xrt/targets/common/target_lists_new.c.in b/src/xrt/targets/common/target_lists_new.c.in
+new file mode 100644
+index 000000000..e9dc58cfe
+--- /dev/null
++++ b/src/xrt/targets/common/target_lists_new.c.in
+@@ -0,0 +1,288 @@
++// Copyright 2019-2024, Collabora, Ltd.
++// Copyright 2026, NVIDIA CORPORATION.
++// SPDX-License-Identifier: BSL-1.0
++/*!
++ * @file
++ * @brief  Common things to pull into a target.
++ * @author Jakob Bornecrantz <jakob@collabora.com>
++ */
++
++#include "xrt/xrt_config_drivers.h"
++
++#include "target_lists.h"
++#include "target_builder_interface.h"
++
++
++#ifdef XRT_BUILD_DRIVER_ARDUINO
++#include "arduino/arduino_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_BLUBUR_S1
++#include "blubur_s1/blubur_s1_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_CONTACTGLOVE
++#include "contactglove/contactglove_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_SIMULATED
++#include "simulated/simulated_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_HDK
++#include "hdk/hdk_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_OHMD
++#include "ohmd/oh_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_PSMV
++#include "psmv/psmv_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_PSSENSE
++#include "pssense/pssense_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_PSVR
++#include "psvr/psvr_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_PSVR2
++#include "psvr2/psvr2_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_ROKID
++#include "rokid/rokid_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_HYDRA
++#include "hydra/hydra_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_DAYDREAM
++#include "daydream/daydream_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_ANDROID
++#include "android/android_prober.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_ILLIXR
++#include "illixr/illixr_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_REALSENSE
++#include "realsense/rs_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_ULV2
++#include "ultraleap_v2/ulv2_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_ULV5
++#include "ultraleap_v5/ulv5_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_DEPTHAI
++#include "depthai/depthai_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_WMR
++#include "wmr/wmr_interface.h"
++#include "wmr/wmr_common.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_XREAL_AIR
++#include "xreal_air/xreal_air_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_EUROC
++#include "euroc/euroc_interface.h"
++#endif
++
++#ifdef XRT_BUILD_DRIVER_HANDTRACKING
++#ifdef XRT_BUILD_DRIVER_DEPTHAI
++#include "ht/ht_interface.h"
++#endif
++#endif
++
++#ifdef XRT_BUILD_DRIVER_TRACKER
++#include "tracker/tracker_device.h"
++#endif
++
++/*!
++ * Builders
++ */
++xrt_builder_create_func_t target_builder_list[] = {
++#ifdef T_BUILDER_QWERTY // High up to override any real hardware.
++    t_builder_qwerty_create,
++#endif // T_BUILDER_QWERTY
++
++#ifdef T_BUILDER_REMOTE // High up to override any real hardware.
++    t_builder_remote_create,
++#endif // T_BUILDER_REMOTE
++
++#ifdef T_BUILDER_SIMULATED // High up to override any real hardware.
++    t_builder_simulated_create,
++#endif // T_BUILDER_SIMULATED
++
++#ifdef XRT_BUILD_DRIVER_RIFT
++    rift_builder_create,
++#endif // XRT_BUILD_DRIVER_RIFT
++
++#ifdef XRT_BUILD_DRIVER_RIFT_S
++    rift_s_builder_create,
++#endif // XRT_BUILD_DRIVER_RIFT_S
++
++#ifdef XRT_BUILD_DRIVER_PSVR2
++    t_builder_psvr2_create,
++#endif // T_BUILDER_PSVR2
++
++#ifdef T_BUILDER_RGB_TRACKING
++    t_builder_rgb_tracking_create,
++#endif // T_BUILDER_RGB_TRACKING
++
++#ifdef T_BUILDER_SIMULAVR
++    t_builder_simula_create,
++#endif // T_BUILDER_SIMULAVR
++
++#ifdef T_BUILDER_STEAMVR
++    t_builder_steamvr_create,
++#endif // T_BUILDER_STEAMVR
++
++#ifdef T_BUILDER_LIGHTHOUSE
++    t_builder_lighthouse_create,
++#endif // T_BUILDER_LIGHTHOUSE
++
++#ifdef T_BUILDER_NS
++    t_builder_north_star_create,
++#endif // T_BUILDER_NS
++
++#ifdef T_BUILDER_WMR
++    t_builder_wmr_create,
++#endif // T_BUILDER_WMR
++
++#ifdef XRT_BUILD_DRIVER_XREAL_AIR
++    xreal_air_builder_create,
++#endif // T_BUILDER_XREAL_AIR
++
++#ifdef T_BUILDER_LEGACY
++    t_builder_legacy_create,
++#endif // T_BUILDER_LEGACY
++
++    NULL,
++};
++
++
++/*!
++ * Each entry should be a vendor ID (VID), product ID (PID), a "found" function,
++ * and a string literal name.
++ *
++ * The "found" function must return `int` and take as parameters:
++ *
++ * - `struct xrt_prober *xp`
++ * - `struct xrt_prober_device **devices`
++ * - `size_t index`
++ * - `struct xrt_device **out_xdevs` (an array of XRT_MAX_DEVICES_PER_PROBE
++ * xrt_device pointers)
++ *
++ * It is called when devices[index] match the VID and PID in the list.
++ * It should return 0 if it decides not to create any devices, negative on
++ * error, and the number of devices created if it creates one or more: it should
++ * assign sequential elements of out_xdevs to the created devices.
++ */
++struct xrt_prober_entry target_entry_list[] = {
++#ifdef XRT_BUILD_DRIVER_CONTACTGLOVE
++    {CONTACTGLOVE2_VID, CONTACTGLOVE2_PID, contactglove2_found, "ContactGlove2", "contactglove"},
++#endif // XRT_BUILD_DRIVER_BLUBUR_S1
++
++#ifdef XRT_BUILD_DRIVER_PSMV
++    {PSMV_VID, PSMV_PID_ZCM1, psmv_found, "PS Move Controller (ZCM1)", "psmv"},
++    {PSMV_VID, PSMV_PID_ZCM2, psmv_found, "PS Move Controller (ZCM2)", "psmv"},
++#endif // XRT_BUILD_DRIVER_PSMV
++
++#ifdef XRT_BUILD_DRIVER_BLUBUR_S1
++    {BLUBUR_S1_VID, BLUBUR_S1_PID, blubur_s1_found, "Blubur S1", "blubur_s1"},
++#endif // XRT_BUILD_DRIVER_BLUBUR_S1
++
++#ifdef XRT_BUILD_DRIVER_ROKID
++    {ROKID_VID, ROKID_PID, rokid_found, "Rokid Air or Max", "rokid"},
++#endif // XRT_BUILD_DRIVER_ROKID
++
++#ifdef XRT_BUILD_DRIVER_PSVR2
++    {PSVR2_VID, PSVR2_PID, psvr2_found, "PlayStation VR2 HMD", "psvr2"},
++#endif // XRT_BUILD_DRIVER_PSVR2
++
++#ifdef XRT_BUILD_DRIVER_HYDRA
++    {HYDRA_VID, HYDRA_PID, hydra_found, "Razer Hydra", "hydra"},
++#endif // XRT_BUILD_DRIVER_HYDRA
++
++#ifdef XRT_BUILD_DRIVER_HDK
++    {HDK_VID, HDK_PID, hdk_found, "OSVR HDK", "osvr"},
++#endif // XRT_BUILD_DRIVER_HDK
++
++#ifdef XRT_BUILD_DRIVER_TRACKER
++    // Replace TRACKER_VID/TRACKER_PID with your actual BLE device VID/PID values
++    {TRACKER_VID, TRACKER_PID, tracker_found, "Custom BLE Tracker", "tracker"},
++#endif // XRT_BUILD_DRIVER_TRACKER
++
++    {0x0000, 0x0000, NULL, NULL, NULL}, // Terminate
++};
++
++struct xrt_prober_entry *target_entry_lists[] = {
++    target_entry_list,
++    NULL, // Terminate
++};
++
++xrt_auto_prober_create_func_t target_auto_list[] = {
++#ifdef XRT_BUILD_DRIVER_PSVR
++    psvr_create_auto_prober,
++#endif
++
++#ifdef XRT_BUILD_DRIVER_ARDUINO
++    // Before OpenHMD
++    arduino_create_auto_prober,
++#endif
++
++#ifdef XRT_BUILD_DRIVER_DAYDREAM
++    // Before OpenHMD
++    daydream_create_auto_prober,
++#endif
++
++#ifdef XRT_BUILD_DRIVER_OHMD
++    // OpenHMD almost as the end as we want to override it with native drivers.
++    oh_create_auto_prober,
++#endif
++
++#ifdef XRT_BUILD_DRIVER_ANDROID
++    android_create_auto_prober,
++#endif
++
++#ifdef XRT_BUILD_DRIVER_ILLIXR
++    illixr_create_auto_prober,
++#endif
++
++#ifdef XRT_BUILD_DRIVER_REALSENSE
++    rs_create_auto_prober,
++#endif
++
++#ifdef XRT_BUILD_DRIVER_EUROC
++    euroc_create_auto_prober,
++#endif
++
++#ifdef XRT_BUILD_DRIVER_SIMULATED
++    // Simulated headset driver last.
++    simulated_create_auto_prober,
++#endif
++
++    NULL, // Terminate
++};
++
++struct xrt_prober_entry_lists target_lists = {
++    target_builder_list,
++    target_entry_lists,
++    target_auto_list,
++    NULL,
++};

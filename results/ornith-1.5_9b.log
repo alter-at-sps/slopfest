@@ -1,0 +1,67 @@
+Warning: No project session found with id 'sloppetition-ornith-1.5_9b'; creating a new session with that id.
+I've read through the repo and written up a plan at `doc/custom_ble_tracker_driver_plan.md`. Here's the summary:
+
+## How a driver plugs into Monado
+
+Monado is layered. A driver lives in **`src/xrt/drivers/<name>/`** and only needs to implement the `xrt_device` contract (`get_tracked_pose`, `update_inputs`, `destroy`, …). The rest — the space overseer, OpenXR bindings, compositor — works unchanged. Devices reach the driver through the **prober system** (`state_trackers/prober/p_prober.c`), which enumerates devices via two mechanisms registered in `targets/common/target_lists.c`:
+
+- **Found entries**: `(VID, PID, found_fn, name)` tuples — used when a device has an addressable VID/PID.
+- **Auto-probers**: probe the system themselves (e.g. Daydream opens a BLE GATT notify endpoint by UUID).
+
+## Your tracker → Monado mapping
+
+| Your tracker feature | OpenXR concept | Reference driver |
+|---|---|---|
+| IMU | `XRT_INPUT_GENERIC_TRACKER_POSE` pose | `twrap`, `realsense` ddev |
+| Grip/trigger floats | `XRT_INPUT_GENERIC_TRIGGER_VALUE` (VEC1 0..1) | `psmv` |
+| A / X buttons | `*_PRIMARY/SECONDARY_CLICK` bools | generic controller |
+| Constellation tracking | `XRT_TRACKING_TYPE_CONSTELLATION` origin | `pssense`, `rift` |
+| Device kind | `XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER` | `psmv` |
+
+## Primary recommendation
+
+Since your packets are **custom BLE (not HID)** and you'll likely discover by **GATT service/char UUID**, the cleanest fit is an **auto-prober** modeled on **Daydream**:
+`os_ble_notify_open(service_uuid, char_uuid, &ble)` → read loop via `os_ble_read` → parse `custom_tracker_protocol.h` packets → fill inputs/IMU → return the device.
+
+If your device *also* exposes a VID/PID over BT-HCI, a **found-entry** is simpler.
+
+## Key files I studied
+- `xrt/xrt_device.h` (contract), `xrt/xrt_prober.h` (discovery), `xrt/xrt_defines.h` (enums), `xrt/xrt_space.h` (tracking origins)
+- `auxiliary/os/os_ble.h` (BLE transport)
+- `auxiliary/util/u_device.h` (alloc/free helpers)
+- Drivers: `psmv/` (VID/PID + input parsing), `daydream/` (BLE auto-prober), `solarxr/` (custom GATT protocol + thread), `twrap/` (generic tracker), `opengloves/` (BT prober + tracking override)
+
+## Two decisions I need from you (in §7 of the doc)
+1. **Float inputs** — two `VEC1_ZERO_TO_ONE` values on two inputs, or fold grip into a pose?
+2. **Discovery** — auto-prober by GATT UUID, or found-entry by VID/PID?
+
+## Build integration (in §8)
+To enable: add `XRT_BUILD_DRIVER_CUSTOM_TRACKER` option in `CMakeLists.txt` (`DEPENDS XRT_HAVE_LINUX XRT_HAVE_DBUS` — note `os_ble` uses BlueZ DBUS, like Arduino/Daydream), register the auto-prober in `target_lists.c`, and link `drv_custom_tracker` into `target_lists` in `targets/common/CMakeLists.txt`.
+
+Note: for constellation tracking to fully work you'd also want `XRT_MODULE_CONSTELLATION_TRACKING` enabled (depends on Ceres). I kept that out of scope since you asked for the driver only.
+
+The plan is at `doc/custom_ble_tracker_driver_plan.md`. I did not write any code or install anything.
+The plan is complete and verified against the actual input definitions. `XRT_INPUT_GENERIC_TRACKER_POSE` is type `POSE` (yaw), and the two triggers map to `VEC1_ZERO_TO_ONE`.
+
+## Summary
+
+I've finalized the driver plan at `doc/custom_ble_tracker_driver_plan.md`. Here's the essence:
+
+**Concept mapping** (verified against `xrt_defines.h`):
+- IMU → `XRT_INPUT_GENERIC_TRACKER_POSE` (POSE/yaw) — generic tracker precedent
+- grip + trigger floats → two `XRT_INPUT_GENERIC_TRIGGER_VALUE` (VEC1_ZERO_TO_ONE)
+- A/X buttons → `*_PRIMARY/SECONDARY_CLICK` (BOOLEAN)
+- Tracking type = `XRT_TRACKING_TYPE_CONSTELLATION`, bus = `XRT_BUS_TYPE_BLUETOOTH`
+
+**Layout** — 6 files in `src/xrt/drivers/custom_tracker/`, modeled on Daydream + a protocol layer:
+- `custom_tracker_interface.h`, `custom_tracker_device.c` (xrt_device impl), `custom_tracker_ble.c` (os_ble wrapper + read loop), `custom_tracker_protocol.h/.c` (packet parse), `custom_tracker_auto_prober.c` (BLE notify subscription → device).
+
+**Discovery** — **auto-prober by GATT service UUID** (Daydream pattern), since packets are custom BLE not HID. VID/PID found-entry is the fallback.
+
+**Device impl** — `U_DEVICE_ALLOC_TRACKING_NONE` (exposes own pose), `m_imu_pre_filter` for ticks→m/s², `m_imu_3dof_update` for gravity-corrected orientation fusion in a background thread; `get_tracked_pose` returns the fused yaw.
+
+**6 open decisions** need your input (esp. #1 float exposure, #2 discovery, #4 IMU gains/handshake).
+
+**Build** — `option_with_deps(...XRT_HAVE_LINUX XRT_HAVE_DBUS)`, add `drv_custom_tracker` to drivers `CMakeLists.txt`, register auto-prober in `target_lists`.
+
+Note the driver is **driver-only**: the constellation tracking system itself (`XRT_MODULE_CONSTELLATION_TRACKING`, Ceres-dependent) and compositor are out of scope, matching your constraint. Nothing written outside the repo and nothing installed globally.
